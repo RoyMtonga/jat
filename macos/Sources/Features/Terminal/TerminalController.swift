@@ -1092,13 +1092,16 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         shouldCascadeWindows = false
     }
 
-    private let verticalTabNavigation = VerticalTabNavigationState()
+    fileprivate let verticalTabNavigation = VerticalTabNavigationState()
+    private var verticalTitlebarControls: [NSView] = []
+    private weak var verticalTitleLabel: NSTextField?
     private var verticalTitleObservation: NSKeyValueObservation?
     private weak var verticalSidebarBorder: VerticalSidebarBorder?
     private var verticalSidebarBorderOffset: NSLayoutConstraint?
     private weak var verticalSidebarBackdrop: VerticalSidebarBackdrop?
     private var verticalSidebarBackdropWidth: NSLayoutConstraint?
     private var verticalToggleOffset: NSLayoutConstraint?
+    private var verticalNavigationSpacing: NSLayoutConstraint?
     fileprivate var animateNextSidebarChange = false
 
     override func windowDidLoad() {
@@ -1378,6 +1381,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         verticalSidebarBackdrop?.isHidden = width <= 0
         verticalSidebarBorderOffset?.constant = max(0, width - 0.5)
         verticalToggleOffset?.constant = width
+        verticalNavigationSpacing?.constant = min(8, width)
         verticalSidebarBorder?.alphaValue = min(1, width / 12)
         verticalSidebarBorder?.isHidden = width <= 0
     }
@@ -1423,9 +1427,11 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         title.lineBreakMode = .byTruncatingMiddle
         title.toolTip = window.title
+        verticalTitleLabel = title
         let toggleSize = toggle.fittingSize
         let newTabSize = newTab.fittingSize
         let navigationSize = navigation.fittingSize
+        verticalTitlebarControls = [toggle, navigation, newTab]
         for view in [title, toggle, navigation, newTab] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             frameView.addSubview(view, positioned: .above, relativeTo: nil)
@@ -1450,6 +1456,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let toggleOffset = toggle.trailingAnchor.constraint(equalTo: content.leadingAnchor)
         toggleOffset.priority = .defaultHigh
         verticalToggleOffset = toggleOffset
+        let navigationSpacing = navigation.leadingAnchor.constraint(equalTo: toggle.trailingAnchor)
+        verticalNavigationSpacing = navigationSpacing
         let titleTrailing = title.trailingAnchor.constraint(
             lessThanOrEqualTo: newTab.leadingAnchor, constant: -8
         )
@@ -1464,7 +1472,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             newTab.centerYAnchor.constraint(equalTo: rowCenter, constant: rowInset),
             newTab.widthAnchor.constraint(equalToConstant: newTabSize.width),
             newTab.heightAnchor.constraint(equalToConstant: newTabSize.height),
-            navigation.leadingAnchor.constraint(equalTo: toggle.trailingAnchor, constant: 8),
+            navigationSpacing,
             navigation.centerYAnchor.constraint(equalTo: rowCenter, constant: rowInset),
             navigation.widthAnchor.constraint(equalToConstant: navigationSize.width),
             navigation.heightAnchor.constraint(equalToConstant: navigationSize.height),
@@ -1482,6 +1490,43 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
     }
 
+    fileprivate func setNativeFullscreenTitlebar(_ fullscreen: Bool) {
+        guard !verticalTitlebarControls.isEmpty else { return }
+        for control in verticalTitlebarControls {
+            control.isHidden = fullscreen
+        }
+        verticalTitleLabel?.isHidden = fullscreen
+        window?.toolbar?.isVisible = !fullscreen
+    }
+
+    func handleVerticalTitlebarDoubleClick(_ event: NSEvent) -> Bool {
+        guard event.type == .leftMouseDown, event.clickCount == 2,
+              let window, event.window === window,
+              !verticalTitlebarControls.isEmpty,
+              !window.styleMask.contains(.fullScreen) else { return false }
+
+        let point = event.locationInWindow
+        guard point.y >= window.contentLayoutRect.maxY else { return false }
+
+        let trafficLights = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+            .compactMap { window.standardWindowButton($0) }
+        guard !(verticalTitlebarControls + trafficLights).contains(where: {
+            !$0.isHiddenOrHasHiddenAncestor && $0.bounds.contains($0.convert(point, from: nil))
+        }) else { return false }
+
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+        case "Minimize":
+            window.performMiniaturize(nil)
+        case "None":
+            break
+        case "Fill", "Maximize", "Zoom", nil:
+            window.performZoom(nil)
+        default:
+            return false
+        }
+        return true
+    }
+
     fileprivate func updateVerticalTabNavigation(windows: [NSWindow], selected: NSWindow?) {
         let index = windows.firstIndex { $0 === selected }
         let canGoBack = index.map { $0 > 0 } ?? false
@@ -1494,7 +1539,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
     }
 
-    private func selectAdjacentVerticalTab(offset: Int) {
+    fileprivate func selectAdjacentVerticalTab(offset: Int) {
         guard let window, let group = window.tabGroup,
               let index = group.windows.firstIndex(where: { $0 === group.selectedWindow }),
               let target = group.windows[safe: index + offset] else { return }
@@ -2093,6 +2138,7 @@ private struct VerticalTabLayout<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = VerticalTabPreferences.isVisible
     @State private var tabs: [Tab] = []
+    @State private var nativeFullscreen = false
 
     init(controller: TerminalController, @ViewBuilder content: () -> Content) {
         self.controller = controller
@@ -2109,6 +2155,36 @@ private struct VerticalTabLayout<Content: View>: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if nativeFullscreen, let controller {
+                fullscreenHeader(controller)
+            }
+            terminalLayout
+        }
+        .onAppear {
+            updateNativeFullscreen(controller?.window?.styleMask.contains(.fullScreen) == true)
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            guard let window = controller?.window, notification.object as? NSWindow === window else { return }
+            updateNativeFullscreen(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            guard let window = controller?.window, notification.object as? NSWindow === window else { return }
+            updateNativeFullscreen(false)
+        }
+        .onChange(of: visible) { value in
+            let animate = controller?.animateNextSidebarChange == true && !reduceMotion
+            controller?.animateNextSidebarChange = false
+            let motion = Animation.timingCurve(0.32, 0.72, 0, 1, duration: value ? 0.22 : 0.18)
+            withAnimation(animate ? motion : nil) {
+                shown = value
+            }
+            refresh()
+        }
+    }
+
+    private var terminalLayout: some View {
         HStack(spacing: 0) {
             sidebar
                 .modifier(VerticalSidebarReveal(width: shown ? sidebarWidth : 0))
@@ -2123,16 +2199,44 @@ private struct VerticalTabLayout<Content: View>: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear { refresh() }
-        .onChange(of: visible) { value in
-            let animate = controller?.animateNextSidebarChange == true && !reduceMotion
-            controller?.animateNextSidebarChange = false
-            let motion = Animation.timingCurve(0.32, 0.72, 0, 1, duration: value ? 0.22 : 0.18)
-            withAnimation(animate ? motion : nil) {
-                shown = value
+    }
+
+    private func updateNativeFullscreen(_ fullscreen: Bool) {
+        guard nativeFullscreen != fullscreen else { return }
+        nativeFullscreen = fullscreen
+        controller?.setNativeFullscreenTitlebar(fullscreen)
+    }
+
+    private func fullscreenHeader(_ controller: TerminalController) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: shown ? 4 : 0) {
+                VerticalTitlebarButton(icon: "sidebar.left", label: "Toggle Sidebar") { [weak controller] in
+                    controller?.toggleVerticalTabs(nil)
+                }
+
+                if shown {
+                    Spacer(minLength: 0)
+                }
+
+                VerticalTabNavigation(state: controller.verticalTabNavigation) { [weak controller] offset in
+                    controller?.selectAdjacentVerticalTab(offset: offset)
+                }
+                .padding(.trailing, shown ? 8 : 0)
             }
-            refresh()
+            .frame(width: shown ? sidebarWidth : nil, alignment: .leading)
+
+            Text(tabs.first(where: \.selected)?.title ?? "Terminal")
+                .font(.system(size: NSFont.systemFontSize, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 0)
+
+            VerticalTitlebarButton(icon: "plus", label: "New Tab") { [weak controller] in
+                controller?.newTab(nil)
+            }
         }
+        .frame(height: 42)
     }
 
     private var sidebar: some View {

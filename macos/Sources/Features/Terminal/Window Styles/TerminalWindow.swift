@@ -189,6 +189,10 @@ class TerminalWindow: NSWindow {
             return
         }
 
+        if terminalController?.handleVerticalTitlebarDoubleClick(event) == true {
+            return
+        }
+
         super.sendEvent(event)
     }
 
@@ -448,7 +452,7 @@ class TerminalWindow: NSWindow {
     var hasVerticalSidebarBackdrop = false
 
     var drawsTitlebarBackground: Bool {
-        !hasVerticalSidebarBackdrop || styleMask.contains(.fullScreen)
+        !hasVerticalSidebarBackdrop
     }
 
     var titlebarContainer: NSView? {
