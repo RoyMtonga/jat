@@ -2138,7 +2138,26 @@ private struct VerticalTabLayout<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = VerticalTabPreferences.isVisible
     @State private var tabs: [Tab] = []
+    @State private var hoveredTab: Tab.ID?
     @State private var nativeFullscreen = false
+    @StateObject private var git = TerminalGitWorkspace()
+    @AppStorage("SidebarGitMode", store: UserDefaults.ghostty) private var gitMode = false
+    @AppStorage("SidebarGitHistory", store: UserDefaults.ghostty) private var gitHistory = false
+    @AppStorage("SidebarPinnedRepository", store: UserDefaults.ghostty) private var pinnedRepository = ""
+    @State private var gitDirectory: String?
+
+    private struct GitRequest: Equatable {
+        let directory: String?
+        let pinned: String?
+        let active: Bool
+        let history: Bool
+    }
+
+    private var gitRequest: GitRequest {
+        .init(directory: gitDirectory, pinned: pinnedRepository.isEmpty ? nil : pinnedRepository,
+              active: (visible && gitMode) || git.inspector != nil,
+              history: gitHistory || git.inspector == .graph)
+    }
 
     init(controller: TerminalController, @ViewBuilder content: () -> Content) {
         self.controller = controller
@@ -2173,9 +2192,39 @@ private struct VerticalTabLayout<Content: View>: View {
             guard let window = controller?.window, notification.object as? NSWindow === window else { return }
             updateNativeFullscreen(false)
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard let window = controller?.window, notification.object as? NSWindow === window else { return }
+            refresh()
+        }
+        .task(id: gitRequest) {
+            let request = gitRequest
+            guard request.active else { return }
+            await git.follow(request.directory, pinned: request.pinned)
+            while !Task.isCancelled {
+                if controller?.window?.isVisible == true {
+                    let directories = Set(TerminalController.all.flatMap { terminal in
+                        terminal.surfaceTree.compactMap(\.pwd)
+                    })
+                    await git.discoverRepositories(directories)
+                    await git.refresh(history: request.history)
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard gitRequest.active else { return }
+            Task { await git.refresh(history: gitRequest.history) }
+        }
+        .onChange(of: gitMode) { enabled in
+            if !enabled && git.inspector != nil { returnToTerminal() }
+        }
+        .onChange(of: git.inspector) { next in
+            if next == nil { restoreTerminalFocus() }
+        }
         .onChange(of: visible) { value in
             let animate = controller?.animateNextSidebarChange == true && !reduceMotion
             controller?.animateNextSidebarChange = false
+            if !value { hoveredTab = nil }
             let motion = Animation.timingCurve(0.32, 0.72, 0, 1, duration: value ? 0.22 : 0.18)
             withAnimation(animate ? motion : nil) {
                 shown = value
@@ -2196,9 +2245,28 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
                 .allowsHitTesting(visible)
                 .accessibilityHidden(!visible)
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack {
+                content
+                    .opacity(git.inspector == nil ? 1 : 0)
+                    .allowsHitTesting(git.inspector == nil)
+                    .accessibilityHidden(git.inspector != nil)
+                if let selection = git.inspector {
+                    TerminalGitInspector(model: git, selection: selection, goBack: returnToTerminal)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func returnToTerminal() {
+        git.inspect(nil)
+        restoreTerminalFocus()
+    }
+
+    private func restoreTerminalFocus() {
+        guard let window = controller?.window, window.isKeyWindow,
+              let surface = controller?.focusedSurface else { return }
+        window.makeFirstResponder(surface)
     }
 
     private func updateNativeFullscreen(_ fullscreen: Bool) {
@@ -2241,13 +2309,20 @@ private struct VerticalTabLayout<Content: View>: View {
 
     private var sidebar: some View {
         VStack(spacing: 8) {
-            ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(tabs) { tab in
-                        tabRow(tab)
+            if gitMode {
+                TerminalGitSidebar(model: git, history: $gitHistory, pinnedRepository: $pinnedRepository)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(tabs) { tab in
+                            tabRow(tab)
+                        }
                     }
                 }
             }
+
+            sidebarModeSwitcher
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
@@ -2256,6 +2331,48 @@ private struct VerticalTabLayout<Content: View>: View {
         .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in
             if controller?.window?.isVisible == true { refresh() }
         }
+    }
+
+    private var sidebarModeSwitcher: some View {
+        let segments = HStack(spacing: 2) {
+            sidebarModeButton("Tabs", icon: "terminal", git: false)
+            sidebarModeButton("Git", icon: "arrow.triangle.branch", git: true)
+        }
+        .padding(3)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Sidebar view")
+
+        return Group {
+            if #available(macOS 26.0, *) {
+                segments.glassEffect(.regular, in: Capsule())
+            } else {
+                segments
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(.primary.opacity(0.12))
+                            .allowsHitTesting(false)
+                    }
+            }
+        }
+    }
+
+    private func sidebarModeButton(_ title: String, icon: String, git: Bool) -> some View {
+        let selected = gitMode == git
+        return Button {
+            gitMode = git
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(width: 34, height: 26)
+                .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(title)
     }
 
     private var resizeHandle: some View {
@@ -2297,50 +2414,65 @@ private struct VerticalTabLayout<Content: View>: View {
     }
 
     private func tabRow(_ tab: Tab) -> some View {
-        let trigger = Button {
-            select(tab)
-        } label: {
-            Text(tab.title)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.trailing, 22)
-                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-                .contentShape(Rectangle())
-        }
+        let hovered = hoveredTab == tab.id
+        let title = Text(tab.title)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.trailing, 22)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
 
         return Group {
-            if #available(macOS 26.0, *) {
-                if tab.selected {
-                    trigger.buttonStyle(.glass).buttonBorderShape(.capsule)
+            if tab.selected {
+                if #available(macOS 26.0, *) {
+                    Button { select(tab) } label: { title }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
                 } else {
-                    trigger.buttonStyle(.glass(.clear)).buttonBorderShape(.capsule)
+                    Button { select(tab) } label: { title }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.secondary)
                 }
-            } else if tab.selected {
-                trigger.buttonStyle(.borderedProminent)
-                    .tint(.secondary)
             } else {
-                trigger.buttonStyle(.bordered)
+                Button { select(tab) } label: {
+                    title
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
+                        .background(hovered ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .accessibilityAddTraits(tab.selected ? .isSelected : [])
         .help(tab.title)
         .overlay(alignment: .trailing) {
-            Button {
-                select(tab)?.closeTab(nil)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 24)
-                    .contentShape(Rectangle())
+            if hovered {
+                Button {
+                    select(tab)?.closeTab(nil)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 5)
+                .accessibilityLabel("Close \(tab.title)")
+                .help("Close Tab")
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 5)
-            .accessibilityLabel("Close \(tab.title)")
-            .help("Close Tab")
+        }
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside {
+                hoveredTab = tab.id
+            } else if hoveredTab == tab.id {
+                hoveredTab = nil
+            }
         }
         .contextMenu {
             Button("Rename Tab…") { select(tab)?.promptTabTitle() }
+            Button("Close Tab") { select(tab)?.closeTab(nil) }
         }
     }
 
@@ -2353,6 +2485,8 @@ private struct VerticalTabLayout<Content: View>: View {
     }
 
     private func refresh() {
+        let directory = controller?.focusedSurface?.pwd
+        if gitDirectory != directory { gitDirectory = directory }
         let selected = controller?.window?.tabGroup?.selectedWindow ?? controller?.window
         let group = windows
         controller?.updateVerticalTabNavigation(windows: group, selected: selected)
