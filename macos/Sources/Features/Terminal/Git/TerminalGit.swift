@@ -376,6 +376,11 @@ enum TerminalGit {
 }
 
 extension TerminalGit {
+    static func stagedPatch(in root: String) throws -> Data {
+        try git(["diff", "--cached", "--patch", "--no-color", "--no-ext-diff", "--no-textconv",
+                 "--ignore-submodules=none", "--submodule=short", "--"], in: root)
+    }
+
     private static let patchOptions = [
         "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
         "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ", "-M",

@@ -26,6 +26,7 @@ final class TerminalGitWorkspace: ObservableObject {
     @Published private(set) var fromGraph = false
     @Published private(set) var jumpPath: String?
     @Published var draft = ""
+    @Published private(set) var generatingCommitMessage = false
     @Published private(set) var busy = false
     @Published var error: String?
 
@@ -228,6 +229,34 @@ final class TerminalGitWorkspace: ObservableObject {
         await mutate(["commit", "-m", message], committedDraft: draft)
     }
 
+    func generateCommitMessage(in requestedRoot: String, replacing originalDraft: String) async {
+        guard root == requestedRoot, draft == originalDraft, !busy, !generatingCommitMessage else { return }
+        let generation = version
+        generatingCommitMessage = true
+        error = nil
+        defer { generatingCommitMessage = false }
+
+        do {
+            let patch = try await TerminalGit.run { try TerminalGit.stagedPatch(in: requestedRoot) }
+            guard version == generation, draft == originalDraft else { return }
+            guard !patch.isEmpty else {
+                throw TerminalGit.Failure(message: "Stage changes before generating a commit message.")
+            }
+            let message = try await TerminalGitCommitMessage.generate(from: patch)
+            guard version == generation, draft == originalDraft else { return }
+            let currentPatch = try await TerminalGit.run { try TerminalGit.stagedPatch(in: requestedRoot) }
+            guard version == generation, draft == originalDraft else { return }
+            guard currentPatch == patch else {
+                throw TerminalGit.Failure(message: "The staged changes changed while Codex was drafting. Generate a new message.")
+            }
+            draft = message
+        } catch is CancellationError {
+            return
+        } catch {
+            if version == generation { self.error = error.localizedDescription }
+        }
+    }
+
     func switchBranch(_ branch: String) async {
         guard branch != snapshot.branch, context?.branches.contains(branch) == true else { return }
         await mutate(["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], switchingBranch: true)
@@ -259,6 +288,8 @@ struct TerminalGitSidebar: View {
     @ObservedObject var model: TerminalGitWorkspace
     @Binding var history: Bool
     @Binding var pinnedRepository: String
+    @State private var confirmingDraftReplacement = false
+    @State private var draftToReplace: (root: String, message: String)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -487,10 +518,25 @@ struct TerminalGitSidebar: View {
                 .padding(10)
 
             HStack {
+                Button(action: requestCommitMessage) {
+                    if model.generatingCommitMessage {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .frame(width: 14, height: 14)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(model.busy || model.generatingCommitMessage || !hasStagedChanges)
+                .accessibilityLabel(model.generatingCommitMessage ? "Generating commit message" : "Generate Commit Message")
+                .help("Generate a commit message with Codex using the staged diff")
+
                 Spacer()
                 Button("Commit Staged") { Task { await model.commit() } }
                     .controlSize(.small)
-                    .disabled(model.busy || !hasStagedChanges
+                    .disabled(model.busy || model.generatingCommitMessage || !hasStagedChanges
                               || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal, 8)
@@ -501,6 +547,25 @@ struct TerminalGitSidebar: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(Color.primary.opacity(0.12))
                 .allowsHitTesting(false)
+        }
+        .alert("Replace your commit message?", isPresented: $confirmingDraftReplacement, presenting: draftToReplace) { draft in
+            Button("Generate with Codex") {
+                Task { await model.generateCommitMessage(in: draft.root, replacing: draft.message) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Codex will use the staged diff to draft a new message.")
+        }
+    }
+
+    private func requestCommitMessage() {
+        guard let root = model.root else { return }
+        let message = model.draft
+        if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Task { await model.generateCommitMessage(in: root, replacing: message) }
+        } else {
+            draftToReplace = (root, message)
+            confirmingDraftReplacement = true
         }
     }
 
