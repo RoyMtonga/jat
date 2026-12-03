@@ -39,6 +39,7 @@ enum TerminalGit {
         let repository: String
         let worktrees: [Worktree]
         let branches: [String]
+        let remotes: [String]
     }
 
     struct Commit: Identifiable, Equatable {
@@ -222,8 +223,10 @@ enum TerminalGit {
         }
         let repository = worktrees.first?.path ?? root
         let branches = try git(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], in: root)
+        let remotes = try git(["remote"], in: root)
         return .init(repository: repository, worktrees: worktrees,
-                     branches: String(decoding: branches, as: UTF8.self).split(separator: "\n").map(String.init))
+                     branches: String(decoding: branches, as: UTF8.self).split(separator: "\n").map(String.init),
+                     remotes: String(decoding: remotes, as: UTF8.self).split(separator: "\n").map(String.init))
     }
 
     static func parseStatus(_ data: Data) -> Snapshot {

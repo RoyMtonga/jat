@@ -2321,8 +2321,15 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
             }
 
-            sidebarModeSwitcher
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                sidebarModeSwitcher
+                Spacer(minLength: 8)
+                if gitMode, let totals = git.workingTreeDiffTotals {
+                    TerminalGitDiffCounts(additions: totals.additions, deletions: totals.deletions)
+                        .padding(.trailing, 8)
+                        .help("Working tree diff totals")
+                }
+            }
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 8)

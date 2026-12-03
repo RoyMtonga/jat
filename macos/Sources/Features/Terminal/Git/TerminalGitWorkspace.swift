@@ -39,6 +39,19 @@ final class TerminalGitWorkspace: ObservableObject {
     private var detailTask: Task<Void, Never>?
     private var knownTabDirectories: Set<String>?
 
+    var workingTreeDiffTotals: TerminalGit.LineCounts? {
+        let counts = snapshot.changes.compactMap(\.counts)
+        guard !counts.isEmpty else { return nil }
+        return .init(
+            additions: counts.reduce(0) { $0 + $1.additions },
+            deletions: counts.reduce(0) { $0 + $1.deletions }
+        )
+    }
+
+    var canPushToRemote: Bool {
+        !snapshot.branch.isEmpty && snapshot.branch != "(detached)"
+    }
+
     func discoverRepositories(_ directories: Set<String>) async {
         guard directories != knownTabDirectories else { return }
         do {
@@ -262,6 +275,29 @@ final class TerminalGitWorkspace: ObservableObject {
         await mutate(["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], switchingBranch: true)
     }
 
+    func fetch(from remote: String? = nil) async {
+        if let remote, context?.remotes.contains(remote) != true { return }
+        await mutate(remote.map { ["fetch", $0] } ?? ["fetch"])
+    }
+
+    func pull(rebase: Bool = false) async {
+        await mutate(rebase ? ["pull", "--rebase"] : ["pull", "--ff-only"])
+    }
+
+    func push() async {
+        await mutate(["push"])
+    }
+
+    func push(to remote: String) async {
+        guard context?.remotes.contains(remote) == true,
+              !snapshot.branch.isEmpty, snapshot.branch != "(detached)" else { return }
+        await mutate(["push", remote, "HEAD:refs/heads/\(snapshot.branch)"])
+    }
+
+    func forcePush() async {
+        await mutate(["push", "--force-with-lease"])
+    }
+
     private func mutate(_ args: [String], committedDraft: String? = nil, switchingBranch: Bool = false) async {
         guard let root, !busy else { return }
         busy = true
@@ -288,6 +324,7 @@ struct TerminalGitSidebar: View {
     @ObservedObject var model: TerminalGitWorkspace
     @Binding var history: Bool
     @Binding var pinnedRepository: String
+    @State private var confirmingForcePush = false
     @State private var confirmingDraftReplacement = false
     @State private var draftToReplace: (root: String, message: String)?
 
@@ -302,10 +339,14 @@ struct TerminalGitSidebar: View {
                 .frame(maxWidth: .infinity)
 
                 if history {
-                    Button("Open Graph", systemImage: "point.3.connected.trianglepath.dotted") {
+                    Button {
                         model.inspect(.graph)
+                    } label: {
+                        Label("Open Graph", systemImage: "point.3.connected.trianglepath.dotted")
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .buttonStyle(.bordered)
                     .task(id: model.root) { await model.refresh(history: true) }
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
@@ -339,25 +380,19 @@ struct TerminalGitSidebar: View {
                 Text(error).font(.caption).foregroundStyle(.red).lineLimit(4).help(error)
                 Button("Dismiss") { model.error = nil }.buttonStyle(.plain)
             }
-            changeSummary
         }
         .padding(.horizontal, 8)
-        .padding(.bottom, 8)
-    }
-
-    @ViewBuilder
-    private var changeSummary: some View {
-        let counts = model.snapshot.changes.compactMap(\.counts)
-        if !counts.isEmpty {
-            let additions = counts.reduce(0) { $0 + $1.additions }
-            let deletions = counts.reduce(0) { $0 + $1.deletions }
-            HStack {
-                Spacer(minLength: 0)
-                TerminalGitDiffCounts(additions: additions, deletions: deletions)
+        .confirmationDialog(
+            "Force push current branch?",
+            isPresented: $confirmingForcePush,
+            titleVisibility: .visible
+        ) {
+            Button("Force Push", role: .destructive) {
+                Task { await model.forcePush() }
             }
-            .padding(.top, 2)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Working tree diff totals: \(additions) additions, \(deletions) deletions")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Jat will use --force-with-lease to protect remote commits you have not fetched.")
         }
     }
 
@@ -486,6 +521,8 @@ struct TerminalGitSidebar: View {
                     changeGroup("Unstaged", unstaged, action: "Stage All", staged: false)
                 }
             }
+            fetchSplitButton
+                .frame(maxWidth: .infinity, alignment: .trailing)
             commitComposer(hasStagedChanges: !staged.isEmpty)
         }
     }
@@ -500,16 +537,6 @@ struct TerminalGitSidebar: View {
 
     private func commitComposer(hasStagedChanges: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Label(branchName, systemImage: "arrow.triangle.branch")
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(branchName)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-            Divider()
-
             TextField("Enter commit message", text: $model.draft, axis: .vertical)
                 .accessibilityLabel("Commit message")
                 .textFieldStyle(.plain)
@@ -567,6 +594,105 @@ struct TerminalGitSidebar: View {
             draftToReplace = (root, message)
             confirmingDraftReplacement = true
         }
+    }
+
+    private var fetchSplitButton: some View {
+        HStack(spacing: 0) {
+            Button {
+                Task { await model.fetch() }
+            } label: {
+                Label("Fetch", systemImage: "arrow.clockwise")
+                    .font(.caption)
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.busy)
+            .help("Fetch from the configured remote")
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.13))
+                .frame(width: 1, height: 12)
+                .accessibilityHidden(true)
+
+            Menu {
+                Button("Fetch", systemImage: "arrow.clockwise") {
+                    Task { await model.fetch() }
+                }
+                .disabled(model.busy)
+
+                Menu("Fetch From") {
+                    remoteChoices { remote in
+                        Task { await model.fetch(from: remote) }
+                    }
+                }
+                .disabled(model.busy || remotes.isEmpty)
+
+                Divider()
+
+                Button("Pull", systemImage: "arrow.down") {
+                    Task { await model.pull() }
+                }
+                .disabled(model.busy)
+
+                Button("Pull (Rebase)") {
+                    Task { await model.pull(rebase: true) }
+                }
+                .disabled(model.busy)
+
+                Divider()
+
+                Button("Push", systemImage: "arrow.up") {
+                    Task { await model.push() }
+                }
+                .disabled(model.busy)
+
+                Menu("Push To") {
+                    remoteChoices { remote in
+                        Task { await model.push(to: remote) }
+                    }
+                }
+                .disabled(model.busy || remotes.isEmpty || !model.canPushToRemote)
+
+                Button("Force Push", systemImage: "arrow.up.to.line") {
+                    confirmingForcePush = true
+                }
+                .disabled(model.busy)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .frame(width: 20, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .disabled(model.busy)
+            .accessibilityLabel("Fetch, pull, and push actions")
+            .help("Fetch, pull, or push")
+        }
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 5))
+        .overlay {
+            RoundedRectangle(cornerRadius: 5)
+                .strokeBorder(Color.primary.opacity(0.10))
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func remoteChoices(action: @escaping (String) -> Void) -> some View {
+        if remotes.isEmpty {
+            Button("No remotes configured") {}
+                .disabled(true)
+        } else {
+            ForEach(remotes, id: \.self) { remote in
+                Button(remote) { action(remote) }
+            }
+        }
+    }
+
+    private var remotes: [String] {
+        model.context?.remotes ?? []
     }
 
     private func changeGroup(
