@@ -25,6 +25,12 @@
 		A5B30539299BEAAB0047F10C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A5B30538299BEAAB0047F10C /* Assets.xcassets */; };
 		FC5218FA2D10FFCE004C93E0 /* zsh in Resources */ = {isa = PBXBuildFile; fileRef = FC5218F92D10FFC7004C93E0 /* zsh */; };
 		FC9ABA9C2D0F53F80020D4C8 /* bash-completion in Resources */ = {isa = PBXBuildFile; fileRef = FC9ABA9B2D0F538D0020D4C8 /* bash-completion */; };
+		771AB1000000000000000003 /* SwiftTreeSitter in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000002 /* SwiftTreeSitter */; };
+		771AB1000000000000000013 /* TreeSitterTypeScript in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000012 /* TreeSitterTypeScript */; };
+		771AB1000000000000000023 /* TreeSitterJavaScript in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000022 /* TreeSitterJavaScript */; };
+		771AB1000000000000000033 /* TreeSitterSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000032 /* TreeSitterSwift */; };
+		771AB1000000000000000043 /* TreeSitterJSON in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000042 /* TreeSitterJSON */; };
+		771AB1000000000000000053 /* TreeSitterBash in Frameworks */ = {isa = PBXBuildFile; productRef = 771AB1000000000000000052 /* TreeSitterBash */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -149,6 +155,12 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				771AB1000000000000000003 /* SwiftTreeSitter in Frameworks */,
+				771AB1000000000000000013 /* TreeSitterTypeScript in Frameworks */,
+				771AB1000000000000000023 /* TreeSitterJavaScript in Frameworks */,
+				771AB1000000000000000033 /* TreeSitterSwift in Frameworks */,
+				771AB1000000000000000043 /* TreeSitterJSON in Frameworks */,
+				771AB1000000000000000053 /* TreeSitterBash in Frameworks */,
 				A51BFC272B30F1B800E92F16 /* Sparkle in Frameworks */,
 				A56B880B2A840447007A0E29 /* Carbon.framework in Frameworks */,
 				A571AB1D2A206FCF00248498 /* GhosttyKit.xcframework in Frameworks */,
@@ -302,6 +314,12 @@
 			);
 			name = Ghostty;
 			packageProductDependencies = (
+				771AB1000000000000000002 /* SwiftTreeSitter */,
+				771AB1000000000000000012 /* TreeSitterTypeScript */,
+				771AB1000000000000000022 /* TreeSitterJavaScript */,
+				771AB1000000000000000032 /* TreeSitterSwift */,
+				771AB1000000000000000042 /* TreeSitterJSON */,
+				771AB1000000000000000052 /* TreeSitterBash */,
 				A51BFC262B30F1B800E92F16 /* Sparkle */,
 			);
 			productName = Ghostty;
@@ -345,6 +363,12 @@
 			);
 			mainGroup = A5B30528299BEAAA0047F10C;
 			packageReferences = (
+				771AB1000000000000000001 /* SwiftTreeSitter package */,
+				771AB1000000000000000011 /* TreeSitterTypeScript package */,
+				771AB1000000000000000021 /* TreeSitterJavaScript package */,
+				771AB1000000000000000031 /* TreeSitterSwift package */,
+				771AB1000000000000000041 /* TreeSitterJSON package */,
+				771AB1000000000000000051 /* TreeSitterBash package */,
 				A51BFC252B30F1B700E92F16 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			productRefGroup = A5B30532299BEAAA0047F10C /* Products */;
@@ -1106,6 +1130,36 @@
 				version = 2.9.6;
 			};
 		};
+		771AB1000000000000000001 /* SwiftTreeSitter package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tree-sitter/swift-tree-sitter";
+			requirement = {kind = exactVersion; version = 0.25.0; };
+		};
+		771AB1000000000000000011 /* TreeSitterTypeScript package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tree-sitter/tree-sitter-typescript";
+			requirement = {kind = exactVersion; version = 0.23.2; };
+		};
+		771AB1000000000000000021 /* TreeSitterJavaScript package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tree-sitter/tree-sitter-javascript";
+			requirement = {kind = exactVersion; version = 0.23.1; };
+		};
+		771AB1000000000000000031 /* TreeSitterSwift package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/alex-pinkus/tree-sitter-swift";
+			requirement = {kind = revision; revision = 82bb3a533e0801fd2bbaa11dc49676e10bf41948; };
+		};
+		771AB1000000000000000041 /* TreeSitterJSON package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tree-sitter/tree-sitter-json";
+			requirement = {kind = exactVersion; version = 0.24.8; };
+		};
+		771AB1000000000000000051 /* TreeSitterBash package */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tree-sitter/tree-sitter-bash";
+			requirement = {kind = exactVersion; version = 0.25.1; };
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1114,6 +1168,12 @@
 			package = A51BFC252B30F1B700E92F16 /* XCRemoteSwiftPackageReference "Sparkle" */;
 			productName = Sparkle;
 		};
+		771AB1000000000000000002 /* SwiftTreeSitter */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000001; productName = SwiftTreeSitter; };
+		771AB1000000000000000012 /* TreeSitterTypeScript */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000011; productName = TreeSitterTypeScript; };
+		771AB1000000000000000022 /* TreeSitterJavaScript */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000021; productName = TreeSitterJavaScript; };
+		771AB1000000000000000032 /* TreeSitterSwift */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000031; productName = TreeSitterSwift; };
+		771AB1000000000000000042 /* TreeSitterJSON */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000041; productName = TreeSitterJSON; };
+		771AB1000000000000000052 /* TreeSitterBash */ = {isa = XCSwiftPackageProductDependency; package = 771AB1000000000000000051; productName = TreeSitterBash; };
 /* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A5B30529299BEAAA0047F10C /* Project object */;

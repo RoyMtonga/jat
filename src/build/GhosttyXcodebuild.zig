@@ -63,9 +63,13 @@ pub fn init(
         step.has_side_effects = true;
         step.cwd = b.path("macos");
         step.environ_map = env_map;
+        // The app and its Swift packages must share an absolute products directory.
         step.addArgs(&.{
+            "/bin/sh",
+            "-c",
+            "exec xcodebuild \"SYMROOT=$PWD/build\" \"$@\"",
             "xcodebuild",
-            "-target",
+            "-scheme",
             "Ghostty",
             "-configuration",
             xc_config,
