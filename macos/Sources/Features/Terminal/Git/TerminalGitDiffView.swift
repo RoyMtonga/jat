@@ -23,69 +23,92 @@ struct TerminalGitDiffCounts: View {
 
 struct TerminalGitDiffView: View {
     let patch: TerminalGitPatch
-    let split: Bool
+    @Binding var split: Bool
     let jumpPath: String?
     let commit: TerminalGit.Commit?
     let details: TerminalGit.CommitDetails?
 
     @State private var collapsed: Set<Int> = []
     @State private var requestedFile: Int?
+    @State private var splitScroll = DiffHorizontalPosition()
+    @State private var unifiedScroll = DiffHorizontalPosition()
 
     var body: some View {
-        if patch.files.isEmpty {
-            Text("No text changes").foregroundStyle(.secondary).padding()
-        } else {
-            VStack(spacing: 0) {
-                HStack {
-                    Button {
-                        if collapsed.isEmpty {
-                            collapsed = Set(patch.files.map(\.id))
-                        } else {
-                            collapsed.removeAll()
+        VStack(spacing: 0) {
+            HStack {
+                let allCollapsed = collapsed.count == patch.files.count
+                let collapseAction = allCollapsed ? "Expand All Files" : "Collapse All Files"
+                Button {
+                    collapsed = allCollapsed ? [] : Set(patch.files.map(\.id))
+                } label: {
+                    Image(systemName: allCollapsed ? "chevron.up.chevron.down" : "chevron.down.chevron.up")
+                }
+                .accessibilityLabel(collapseAction)
+                .help(collapseAction)
+                .disabled(patch.files.isEmpty)
+
+                Picker("Diff layout", selection: $split) {
+                    Image(systemName: "rectangle.split.1x2")
+                        .accessibilityLabel("Unified Diff")
+                        .help("Unified Diff")
+                        .tag(false)
+                    Image(systemName: "rectangle.split.2x1")
+                        .accessibilityLabel("Split Diff")
+                        .help("Split Diff")
+                        .tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(patch.files.isEmpty)
+
+                Spacer()
+                if patch.files.count > 1 {
+                    Menu {
+                        ForEach(patch.files) { file in
+                            Button(file.path) { requestedFile = file.id }
                         }
                     } label: {
-                        Label(collapsed.isEmpty ? "Collapse All" : "Expand All", systemImage: "chevron.up.chevron.down")
+                        Label("\(patch.files.count) changed files", systemImage: "list.bullet")
                     }
-                    Spacer()
-                    if patch.files.count > 1 {
-                        Menu {
-                            ForEach(patch.files) { file in
-                                Button(file.path) { requestedFile = file.id }
-                            }
-                        } label: {
-                            Label("\(patch.files.count) changed files", systemImage: "list.bullet")
-                        }
-                        .fixedSize()
-                    }
-                    TerminalGitDiffCounts(additions: patch.files.map(\.additions).reduce(0, +),
-                                          deletions: patch.files.map(\.deletions).reduce(0, +))
+                    .fixedSize()
                 }
-                .font(.callout)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                Divider()
+                TerminalGitDiffCounts(additions: patch.files.map(\.additions).reduce(0, +),
+                                      deletions: patch.files.map(\.deletions).reduce(0, +))
+            }
+            .font(.callout)
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            Divider()
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            if let commit { commitHeader(commit) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if let commit {
+                            commitHeader(commit)
+                            Divider()
+                        }
+                        if patch.files.isEmpty {
+                            Text("No text changes").foregroundStyle(.secondary).padding(8)
+                        } else {
                             ForEach(patch.files) { file in
                                 fileSection(file).id(file.id)
                             }
                         }
-                        .padding(10)
                     }
-                    .task(id: jumpPath) {
-                        if let jumpPath, let file = patch.files.first(where: { $0.path == jumpPath || $0.oldPath == jumpPath }) {
-                            proxy.scrollTo(file.id, anchor: .top)
-                        }
+                    .padding(10)
+                }
+                .task(id: jumpPath) {
+                    if let jumpPath, let file = patch.files.first(where: { $0.path == jumpPath || $0.oldPath == jumpPath }) {
+                        proxy.scrollTo(file.id, anchor: .top)
                     }
-                    .onChange(of: requestedFile) { next in
-                        if let next {
-                            collapsed.remove(next)
-                            proxy.scrollTo(next, anchor: .top)
-                            requestedFile = nil
-                        }
+                }
+                .onChange(of: requestedFile) { next in
+                    if let next {
+                        collapsed.remove(next)
+                        proxy.scrollTo(next, anchor: .top)
+                        requestedFile = nil
                     }
                 }
             }
@@ -93,20 +116,40 @@ struct TerminalGitDiffView: View {
     }
 
     private func commitHeader(_ commit: TerminalGit.Commit) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Label(commit.author, systemImage: "person.crop.circle").font(.headline)
-                Spacer()
-                Button("Copy SHA", systemImage: "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(commit.id, forType: .string)
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: "person")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 40, height: 40)
+                .background(Color.primary.opacity(0.065), in: Circle())
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(commit.author).font(.headline)
+                        let date = (details?.date ?? commit.date).formatted(date: .abbreviated, time: .shortened)
+                        Text(details.flatMap { $0.email.isEmpty ? nil : "\(date) · \($0.email)" } ?? date)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Copy SHA", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(commit.id, forType: .string)
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Copy Commit SHA")
                 }
-                .buttonStyle(.borderless)
+
+                Text(details?.message ?? commit.subject)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            let date = (details?.date ?? commit.date).formatted()
-            Text(details.flatMap { $0.email.isEmpty ? nil : "\(date) · \($0.email)" } ?? date)
-                .font(.callout).foregroundStyle(.secondary)
-            Text(details?.message ?? commit.subject).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(10)
     }
@@ -152,13 +195,15 @@ struct TerminalGitDiffView: View {
                     let rows = hunk.splitRows
                     if split {
                         HStack(spacing: 0) {
-                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .old)
+                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .old, position: splitScroll)
+                                .frame(maxWidth: .infinity)
                             Divider()
-                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .new)
+                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .new, position: splitScroll)
+                                .frame(maxWidth: .infinity)
                         }
                         .frame(height: CGFloat(rows.count) * TerminalGitDiffText.lineHeight)
                     } else {
-                        TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .unified)
+                        TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .unified, position: unifiedScroll)
                             .frame(height: CGFloat(hunk.lines.count) * TerminalGitDiffText.lineHeight)
                     }
                 }
@@ -177,27 +222,20 @@ private struct TerminalGitDiffText: NSViewRepresentable {
     let rows: [TerminalGitPatch.Row]
     let lines: [TerminalGitPatch.Line]
     let side: Side
+    let position: DiffHorizontalPosition
     static let lineHeight: CGFloat = 19
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = HorizontalDiffScrollView()
+    func makeNSView(context: Context) -> DiffRowBackground {
+        let pane = DiffRowBackground()
+        let scroll = pane.scroll
         let text = DiffCodeTextView(frame: .zero)
-        let background = DiffRowBackground()
-        background.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(background, positioned: .below, relativeTo: scroll.contentView)
-        NSLayoutConstraint.activate([
-            background.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
-            background.topAnchor.constraint(equalTo: scroll.topAnchor),
-            background.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
-        ])
-        scroll.rowBackground = background
         scroll.documentView = text
         scroll.hasVerticalScroller = false
         scroll.hasHorizontalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.contentView.drawsBackground = false
         text.drawsBackground = false
         text.isEditable = false
         text.isSelectable = true
@@ -205,17 +243,18 @@ private struct TerminalGitDiffText: NSViewRepresentable {
         text.isVerticallyResizable = false
         text.minSize = .zero
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        text.textContainerInset = .zero
+        text.textContainerInset = NSSize(width: 6, height: 0)
         text.textContainer?.lineFragmentPadding = 0
         text.textContainer?.heightTracksTextView = false
         text.textContainer?.widthTracksTextView = false
         text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
                                                   height: CGFloat.greatestFiniteMagnitude)
         text.autoresizingMask = []
-        return scroll
+        return pane
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ pane: DiffRowBackground, context: Context) {
+        let scroll = pane.scroll
         guard let text = scroll.documentView as? NSTextView else { return }
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         let paragraph = NSMutableParagraphStyle()
@@ -228,28 +267,18 @@ private struct TerminalGitDiffText: NSViewRepresentable {
         let content = NSMutableAttributedString()
         let longest = lines.compactMap { [$0.old, $0.new].compactMap { $0 }.max() }.max() ?? 1
         let digits = max(3, String(longest).count)
-        func number(_ value: Int?) -> String {
-            let number = value.map(String.init) ?? ""
-            return String(repeating: " ", count: max(0, digits - number.count)) + number
-        }
+        let columnCount = side == .unified ? 2 : 1
+        let columnWidth = CGFloat(digits + 2) * font.maximumAdvancement.width
+        let gutterWidth = ceil(CGFloat(columnCount) * columnWidth + 6)
+        var gutterRows: [DiffRowBackground.Row] = []
         func append(_ line: TerminalGitPatch.Line?, other: TerminalGitPatch.Line?) {
-            let gutter: String
+            let numbers: [Int?]
             switch side {
-            case .old: gutter = " \(number(line?.old))  "
-            case .new: gutter = " \(number(line?.new))  "
-            case .unified:
-                let mark = line?.kind == .addition ? "+" : (line?.kind == .deletion ? "−" : " ")
-                gutter = " \(number(line?.old)) \(number(line?.new)) \(mark) "
+            case .old: numbers = [line?.old]
+            case .new: numbers = [line?.new]
+            case .unified: numbers = [line?.old, line?.new]
             }
-            let start = content.length
-            content.append(NSAttributedString(string: gutter, attributes: attributes))
-            let gutterColor: NSColor
-            switch line?.kind {
-            case .addition: gutterColor = .systemGreen
-            case .deletion: gutterColor = .systemRed
-            default: gutterColor = .secondaryLabelColor
-            }
-            content.addAttribute(.foregroundColor, value: gutterColor, range: NSRange(location: start, length: gutter.utf16.count))
+            gutterRows.append(.init(kind: line?.kind, numbers: numbers))
             let sourceStart = content.length
             let source = (line?.text ?? "").replacingOccurrences(of: "\r", with: "␍")
             content.append(NSAttributedString(string: source + "\n", attributes: attributes))
@@ -272,7 +301,7 @@ private struct TerminalGitDiffText: NSViewRepresentable {
                 if line.kind == .addition || line.kind == .deletion {
                     let color: NSColor = line.kind == .addition ? .systemGreen : .systemRed
                     if let other, let span = TerminalGitPatch.changedSpan(line.text, comparedTo: other.text) {
-                        content.addAttribute(.backgroundColor, value: color.withAlphaComponent(0.33),
+                        content.addAttribute(.backgroundColor, value: color.withAlphaComponent(0.37),
                                              range: NSRange(location: sourceStart + span.lowerBound, length: span.count))
                     }
                 }
@@ -299,16 +328,7 @@ private struct TerminalGitDiffText: NSViewRepresentable {
             }
         }
 
-        let kinds: [TerminalGitPatch.Line.Kind?]
-        switch side {
-        case .unified: kinds = lines.map { $0.kind }
-        case .old: kinds = rows.map { $0.left?.kind }
-        case .new: kinds = rows.map { $0.right?.kind }
-        }
-        if let background = (scroll as? HorizontalDiffScrollView)?.rowBackground, background.kinds != kinds {
-            background.kinds = kinds
-            background.needsDisplay = true
-        }
+        pane.update(rows: gutterRows, width: gutterWidth, columnWidth: columnWidth, font: font)
         if text.attributedString() != content {
             text.textStorage?.setAttributedString(content)
         }
@@ -316,17 +336,85 @@ private struct TerminalGitDiffText: NSViewRepresentable {
             layout.ensureLayout(for: container)
             let size = layout.usedRect(for: container).size
             let rowCount = side == .unified ? lines.count : rows.count
-            text.setFrameSize(NSSize(width: ceil(size.width + 10), height: CGFloat(rowCount) * Self.lineHeight))
+            scroll.setDocumentSize(
+                NSSize(width: ceil(size.width + 16), height: CGFloat(rowCount) * Self.lineHeight),
+                position: position
+            )
+        }
+    }
+}
+
+@MainActor
+private final class DiffHorizontalPosition {
+    private let views = NSHashTable<HorizontalDiffScrollView>.weakObjects()
+    private(set) var offset: CGFloat = 0
+    private(set) var contentWidth: CGFloat = 0
+
+    func register(_ view: HorizontalDiffScrollView, naturalWidth: CGFloat) {
+        views.add(view)
+        if naturalWidth > contentWidth {
+            contentWidth = naturalWidth
+            for pane in views.allObjects { pane.applySharedPosition() }
+        } else {
+            view.applySharedPosition()
+        }
+    }
+
+    func scroll(to offset: CGFloat, from source: HorizontalDiffScrollView) {
+        guard self.offset != offset else { return }
+        self.offset = offset
+        for view in views.allObjects where view !== source {
+            view.applySharedPosition()
         }
     }
 }
 
 private final class HorizontalDiffScrollView: NSScrollView {
-    weak var rowBackground: DiffRowBackground?
+    private weak var position: DiffHorizontalPosition?
+    private var documentSize = NSSize.zero
+    private var applyingPosition = false
+    private var previousViewportWidth: CGFloat?
+
+    func setDocumentSize(_ size: NSSize, position: DiffHorizontalPosition) {
+        documentSize = size
+        self.position = position
+        position.register(self, naturalWidth: size.width)
+    }
+
+    func applySharedPosition() {
+        guard let position, let documentView, !applyingPosition else { return }
+        applyingPosition = true
+        defer { applyingPosition = false }
+        let size = NSSize(width: max(contentView.bounds.width, position.contentWidth), height: documentSize.height)
+        if documentView.frame.size != size { documentView.setFrameSize(size) }
+        let x = min(position.offset, max(0, size.width - contentView.bounds.width))
+        if contentView.bounds.origin.x != x {
+            contentView.scroll(to: NSPoint(x: x, y: 0))
+            super.reflectScrolledClipView(contentView)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        applySharedPosition()
+    }
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        guard clipView === contentView else { return }
+        let width = clipView.bounds.width
+        defer { previousViewportWidth = width }
+        guard !applyingPosition, previousViewportWidth == width else { return }
+        position?.scroll(to: clipView.bounds.origin.x, from: self)
+    }
 
     override func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) {
-            nextResponder?.scrollWheel(with: event)
+            if let enclosingScrollView {
+                enclosingScrollView.scrollWheel(with: event)
+            } else {
+                nextResponder?.scrollWheel(with: event)
+            }
         } else {
             super.scrollWheel(with: event)
         }
@@ -338,25 +426,110 @@ private final class DiffCodeTextView: NSTextView {
 }
 
 private final class DiffRowBackground: NSView {
-    var kinds: [TerminalGitPatch.Line.Kind?] = []
+    struct Row: Equatable {
+        let kind: TerminalGitPatch.Line.Kind?
+        let numbers: [Int?]
+    }
+
+    let scroll = HorizontalDiffScrollView()
+    private var gutterWidth: NSLayoutConstraint?
+    private var rows: [Row] = []
+    private var columnWidth: CGFloat = 0
+    private var font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+
     override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init() {
+        super.init(frame: .zero)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        let gutterWidth = scroll.leadingAnchor.constraint(equalTo: leadingAnchor)
+        self.gutterWidth = gutterWidth
+        NSLayoutConstraint.activate([
+            gutterWidth,
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(rows: [Row], width: CGFloat, columnWidth: CGFloat, font: NSFont) {
+        if gutterWidth?.constant != width { gutterWidth?.constant = width }
+        guard self.rows != rows || self.columnWidth != columnWidth || self.font != font else { return }
+        self.rows = rows
+        self.columnWidth = columnWidth
+        self.font = font
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let rowHeight = TerminalGitDiffText.lineHeight
         let start = max(0, Int(floor(dirtyRect.minY / rowHeight)))
-        let end = min(kinds.count, Int(ceil(dirtyRect.maxY / rowHeight)))
+        let end = min(rows.count, Int(ceil(dirtyRect.maxY / rowHeight)))
         guard start < end else { return }
+
+        let gutter = gutterWidth?.constant ?? 0
+        NSColor.labelColor.withAlphaComponent(0.04).setFill()
+        NSRect(x: 0, y: dirtyRect.minY, width: gutter, height: dirtyRect.height).fill()
+        NSColor.separatorColor.setFill()
+        NSRect(x: gutter - 0.5, y: dirtyRect.minY, width: 0.5, height: dirtyRect.height).fill()
+
         for index in start..<end {
+            let row = rows[index]
+            let rect = NSRect(x: 0, y: CGFloat(index) * rowHeight, width: bounds.width, height: rowHeight)
             let color: NSColor
-            switch kinds[index] {
-            case .addition: color = .systemGreen.withAlphaComponent(0.12)
-            case .deletion: color = .systemRed.withAlphaComponent(0.12)
-            case nil: color = .quaternaryLabelColor.withAlphaComponent(0.08)
-            default: continue
+            switch row.kind {
+            case .addition: color = .systemGreen
+            case .deletion: color = .systemRed
+            case nil:
+                drawMissingLine(in: rect, gutter: gutter)
+                continue
+            default: color = .secondaryLabelColor
             }
-            color.setFill()
-            NSRect(x: 0, y: CGFloat(index) * rowHeight, width: bounds.width, height: rowHeight).fill()
+
+            if row.kind == .addition || row.kind == .deletion {
+                color.withAlphaComponent(0.15).setFill()
+                rect.fill()
+                color.withAlphaComponent(0.75).setFill()
+                NSRect(x: 0, y: rect.minY, width: 2, height: rowHeight).fill()
+                color.withAlphaComponent(0.3).setFill()
+                if index == 0 || rows[index - 1].kind != row.kind {
+                    NSRect(x: 0, y: rect.minY, width: rect.width, height: 0.5).fill()
+                }
+                if index == rows.count - 1 || rows[index + 1].kind != row.kind {
+                    NSRect(x: 0, y: rect.maxY - 0.5, width: rect.width, height: 0.5).fill()
+                }
+            }
+
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            for (column, number) in row.numbers.enumerated() {
+                guard let number else { continue }
+                let label = String(number) as NSString
+                let size = label.size(withAttributes: attributes)
+                let x = CGFloat(column + 1) * columnWidth - size.width
+                label.draw(at: NSPoint(x: x, y: rect.midY - size.height / 2), withAttributes: attributes)
+            }
         }
+    }
+
+    private func drawMissingLine(in rect: NSRect, gutter: CGFloat) {
+        let fill = NSRect(x: gutter, y: rect.minY, width: max(0, rect.width - gutter), height: rect.height)
+        NSColor.labelColor.withAlphaComponent(0.025).setFill()
+        fill.fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: fill).addClip()
+        NSColor.labelColor.withAlphaComponent(0.08).setStroke()
+        let stripes = NSBezierPath()
+        stripes.lineWidth = 0.5
+        let stagger = CGFloat(Int(rect.minY) % 7)
+        for x in stride(from: fill.minX - rect.height - stagger, to: fill.maxX, by: 7) {
+            stripes.move(to: NSPoint(x: x, y: rect.maxY))
+            stripes.line(to: NSPoint(x: x + rect.height, y: rect.minY))
+        }
+        stripes.stroke()
+        NSGraphicsContext.restoreGraphicsState()
     }
 }

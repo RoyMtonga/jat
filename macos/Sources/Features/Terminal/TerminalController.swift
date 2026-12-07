@@ -2151,12 +2151,13 @@ private struct VerticalTabLayout<Content: View>: View {
         let pinned: String?
         let active: Bool
         let history: Bool
+        let graph: Bool
     }
 
     private var gitRequest: GitRequest {
         .init(directory: gitDirectory, pinned: pinnedRepository.isEmpty ? nil : pinnedRepository,
-              active: (visible && gitMode) || git.inspector != nil,
-              history: gitHistory || git.inspector == .graph)
+              active: (visible && gitMode) || git.inspector != nil || git.showingOutput,
+              history: gitHistory, graph: git.inspector == .graph || git.fromGraph)
     }
 
     init(controller: TerminalController, @ViewBuilder content: () -> Content) {
@@ -2216,10 +2217,20 @@ private struct VerticalTabLayout<Content: View>: View {
             Task { await git.refresh(history: gitRequest.history) }
         }
         .onChange(of: gitMode) { enabled in
-            if !enabled && git.inspector != nil { returnToTerminal() }
+            if !enabled && (git.inspector != nil || git.showingOutput) { returnToTerminal() }
         }
         .onChange(of: git.inspector) { next in
             if next == nil { restoreTerminalFocus() }
+        }
+        .sheet(isPresented: Binding(
+            get: { git.authentication != nil },
+            set: { if !$0 { git.cancelAuthentication() } }
+        )) {
+            if let authentication = git.authentication {
+                TerminalGitCredentialSheet(authentication: authentication, cancel: git.cancelAuthentication)
+                    .id(authentication.id)
+                    .interactiveDismissDisabled()
+            }
         }
         .onChange(of: visible) { value in
             let animate = controller?.animateNextSidebarChange == true && !reduceMotion
@@ -2247,10 +2258,15 @@ private struct VerticalTabLayout<Content: View>: View {
                 .accessibilityHidden(!visible)
             ZStack {
                 content
-                    .opacity(git.inspector == nil ? 1 : 0)
-                    .allowsHitTesting(git.inspector == nil)
-                    .accessibilityHidden(git.inspector != nil)
-                if let selection = git.inspector {
+                    .opacity(git.inspector == nil && !git.showingOutput ? 1 : 0)
+                    .allowsHitTesting(git.inspector == nil && !git.showingOutput)
+                    .accessibilityHidden(git.inspector != nil || git.showingOutput)
+                if git.showingOutput, let root = git.root {
+                    TerminalGitOutputView(root: root) {
+                        git.showingOutput = false
+                        if git.inspector == nil { restoreTerminalFocus() }
+                    }
+                } else if let selection = git.inspector {
                     TerminalGitInspector(model: git, selection: selection, goBack: returnToTerminal)
                 }
             }
@@ -2261,6 +2277,13 @@ private struct VerticalTabLayout<Content: View>: View {
     private func returnToTerminal() {
         git.inspect(nil)
         restoreTerminalFocus()
+    }
+
+    private func openGitTerminal(_ root: String?) {
+        guard let controller else { return }
+        var config = Ghostty.SurfaceConfiguration()
+        config.workingDirectory = root ?? gitDirectory
+        TerminalController.newTab(controller.ghostty, from: controller.window, withBaseConfig: config)
     }
 
     private func restoreTerminalFocus() {
@@ -2310,7 +2333,8 @@ private struct VerticalTabLayout<Content: View>: View {
     private var sidebar: some View {
         VStack(spacing: 8) {
             if gitMode {
-                TerminalGitSidebar(model: git, history: $gitHistory, pinnedRepository: $pinnedRepository)
+                TerminalGitSidebar(model: git, history: $gitHistory, pinnedRepository: $pinnedRepository,
+                                   openTerminal: openGitTerminal)
             } else {
                 ScrollView {
                     VStack(spacing: 6) {

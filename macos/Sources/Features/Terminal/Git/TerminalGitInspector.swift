@@ -16,20 +16,25 @@ struct TerminalGitInspector: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button("Back to Terminal", systemImage: "terminal", action: goBack)
-                if case .commit = selection {
-                    Button(model.fromGraph ? "Back to Graph" : "Open Graph", systemImage: "chevron.left") { model.inspect(.graph) }
+                Button(action: goBack) {
+                    Image(systemName: "xmark")
                 }
+                .accessibilityLabel("Back to Terminal")
+                .help("Back to Terminal")
                 Text(title).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                if selection != .graph {
-                    Picker("Diff layout", selection: $split) {
-                        Label("Unified", systemImage: "rectangle.split.1x2").tag(false)
-                        Label("Split", systemImage: "rectangle.split.2x1").tag(true)
+                Button { model.showingOutput = true } label: { Image(systemName: "text.alignleft") }
+                    .accessibilityLabel("Show Git Output")
+                    .help("Show Git Output")
+                if case .commit = selection {
+                    let graphAction = model.fromGraph ? "Back to Graph" : "Open Graph"
+                    Button {
+                        model.inspect(.graph)
+                    } label: {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
+                    .accessibilityLabel(graphAction)
+                    .help(graphAction)
                 }
             }
             .padding(10)
@@ -50,13 +55,13 @@ struct TerminalGitInspector: View {
                 }
                 if selection != .graph { patch }
             }
-            if let error = model.error {
-                HStack {
-                    Text(error).lineLimit(3).help(error)
-                    Spacer()
-                    Button("Dismiss") { model.error = nil }
+            if selection == .graph, let error = model.historyError ?? model.refreshError {
+                GitInlineRetry(message: "Couldn’t refresh the graph.", details: error) {
+                    Task {
+                        await model.refresh(history: false)
+                        if model.historyError != nil { await model.loadHistory() }
+                    }
                 }
-                .font(.caption)
                 .padding(8)
             }
         }
@@ -81,9 +86,12 @@ struct TerminalGitInspector: View {
     private var patch: some View {
         Group {
             if let error = model.diffError {
-                Text(error).textSelection(.enabled).padding()
+                GitInlineRetry(message: "Couldn’t load the diff.", details: error) {
+                    model.inspect(selection, returningToGraph: model.fromGraph, path: model.jumpPath)
+                }
+                .padding()
             } else if let diff = model.diff {
-                TerminalGitDiffView(patch: diff, split: split, jumpPath: model.jumpPath,
+                TerminalGitDiffView(patch: diff, split: $split, jumpPath: model.jumpPath,
                                     commit: reviewedCommit, details: model.details)
                     .id(title)
             } else {
@@ -259,8 +267,10 @@ struct TerminalGitInspector: View {
                         }
                         fileTree(GitFileNode.tree(details.files), commit: commit)
                     } else if let error = model.detailsError {
-                        Text(error).foregroundStyle(.secondary).textSelection(.enabled)
-                            .padding(14)
+                        GitInlineRetry(message: "Couldn’t load commit details.", details: error) {
+                            model.selectGraphCommit(commit)
+                        }
+                        .padding(14)
                     } else {
                         ProgressView().controlSize(.small).padding(14)
                     }

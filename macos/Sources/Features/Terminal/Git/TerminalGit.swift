@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -24,6 +25,11 @@ enum TerminalGit {
     struct Snapshot {
         var branch = ""
         var head: String?
+        var upstream: String?
+        var ahead: Int?
+        var behind: Int?
+        var operation: OperationState?
+        var conflicts: [String] { changes.filter { $0.status == "U" }.map(\.path) }
         var changes: [Change] = []
     }
 
@@ -144,6 +150,18 @@ enum TerminalGit {
     }
 
     static func git(_ arguments: [String], in path: String, readOnly: Bool = true) throws -> Data {
+        let result = try command(arguments, in: path, readOnly: readOnly)
+        guard result.succeeded else {
+            throw Failure(message: result.failureText)
+        }
+        guard !result.stdoutTruncated else { throw Failure(message: "Git output is too large to display.") }
+        return result.stdout
+    }
+
+    static func command(
+        _ arguments: [String], in path: String, readOnly: Bool,
+        timeout: Double = 60, outputLimit: Int = Self.outputLimit, askPass: TerminalGitAskPass? = nil
+    ) throws -> CommandResult {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else {
             throw Failure(message: "Git is unavailable. Install Apple’s Command Line Tools to use Jat Git.")
         }
@@ -159,35 +177,80 @@ enum TerminalGit {
         }
         environment["LC_ALL"] = "C"
         environment["GIT_TERMINAL_PROMPT"] = "0"
+        if let askPass {
+            environment.merge(askPass.environment) { _, value in value }
+        }
         if readOnly { environment["GIT_OPTIONAL_LOCKS"] = "0" }
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        let errors = DispatchQueue(label: "dev.royy.jat.git.stderr")
-        nonisolated(unsafe) var errorData = Data()
+        let pipes = [Pipe(), Pipe()]
+        process.standardOutput = pipes[0]
+        process.standardError = pipes[1]
+        let started = Date()
+        let clock = ContinuousClock()
+        let start = clock.now
         try process.run()
-        errors.async {
-            let handle = stderr.fileHandleForReading
-            while let chunk = try? handle.read(upToCount: 16_384), !chunk.isEmpty {
-                if errorData.count < 65_536 { errorData.append(chunk) }
+
+        let readers = pipes.map(\.fileHandleForReading)
+        defer { for reader in readers { try? reader.close() } }
+        var pollers = readers.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var streams = [Data(), Data()]
+        var truncated = [false, false]
+        let limits = [outputLimit, 64 * 1024]
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        var timedOut = false
+        var cancelled = false
+
+        while process.isRunning || pollers.contains(where: { $0.fd >= 0 }) {
+            cancelled = askPass?.isCancelled == true
+            if cancelled || clock.now >= start.advanced(by: .seconds(timeout)) {
+                timedOut = !cancelled
+                let pid = process.processIdentifier
+                // Foundation normally starts the child in its own process group.
+                // Stop its helpers as well when the group is separate from Jat.
+                let isolatedGroup = getpgid(pid) == pid && getpgrp() != pid
+                if isolatedGroup || process.isRunning {
+                    let target = isolatedGroup ? -pid : pid
+                    _ = Darwin.kill(target, SIGTERM)
+                    let grace = clock.now.advanced(by: .milliseconds(500))
+                    while (isolatedGroup ? Darwin.kill(target, 0) == 0 : process.isRunning),
+                          clock.now < grace { Thread.sleep(forTimeInterval: 0.02) }
+                    if isolatedGroup || process.isRunning { _ = Darwin.kill(target, SIGKILL) }
+                }
+                break
+            }
+            let ready = pollers.withUnsafeMutableBufferPointer { Darwin.poll($0.baseAddress, nfds_t($0.count), 100) }
+            if ready < 0, errno == EINTR { continue }
+            if ready < 0 {
+                if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+                process.waitUntilExit()
+                throw Failure(message: "Jat couldn’t read Git output. Check the repository before retrying.")
+            }
+            for index in pollers.indices where pollers[index].revents != 0 {
+                let fd = pollers[index].fd
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else {
+                    pollers[index].fd = -1
+                    continue
+                }
+                let remaining = limits[index] - streams[index].count
+                if index == 1 && count > remaining {
+                    streams[index].removeFirst(count - remaining)
+                    streams[index].append(contentsOf: buffer.prefix(count))
+                } else {
+                    streams[index].append(contentsOf: buffer.prefix(min(count, remaining)))
+                }
+                truncated[index] = truncated[index] || count > remaining
             }
         }
-        let handle = stdout.fileHandleForReading
-        var data = Data()
-        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
-            if data.count <= outputLimit { data.append(chunk) }
-        }
         process.waitUntilExit()
-        errors.sync {}
-        guard process.terminationStatus == 0 else {
-            let message = String(decoding: errorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Failure(message: message.isEmpty ? "Git exited with status \(process.terminationStatus)." : message)
-        }
-        guard data.count <= outputLimit else { throw Failure(message: "Git output is too large to display.") }
-        return data
+        return CommandResult(started: started, duration: Date().timeIntervalSince(started),
+                             status: process.terminationStatus, timedOut: timedOut,
+                             stdout: askPass?.scrub(streams[0]) ?? streams[0],
+                             stderr: askPass?.scrub(streams[1]) ?? streams[1],
+                             stdoutTruncated: truncated[0], stderrTruncated: truncated[1],
+                             cancelled: cancelled || askPass?.isCancelled == true)
     }
 
     static func resolve(_ directory: String) throws -> String? {
@@ -245,6 +308,18 @@ enum TerminalGit {
                 snapshot.head = head == "(initial)" ? nil : head
                 continue
             }
+            if record.hasPrefix("# branch.upstream ") {
+                snapshot.upstream = String(record.dropFirst(18))
+                continue
+            }
+            if record.hasPrefix("# branch.ab ") {
+                let counts = record.dropFirst(12).split(separator: " ")
+                if counts.count == 2 {
+                    snapshot.ahead = Int(counts[0].dropFirst())
+                    snapshot.behind = Int(counts[1].dropFirst())
+                }
+                continue
+            }
             if record.hasPrefix("? ") {
                 snapshot.changes.append(.init(id: .init(path: String(record.dropFirst(2)), staged: false),
                                               status: "?", previousPath: nil))
@@ -297,6 +372,7 @@ enum TerminalGit {
 
     static func snapshot(_ path: String) throws -> Snapshot {
         var result = try parseStatus(git(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], in: path))
+        result.operation = try operationState(in: path)
         let diff = ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"]
         let unstaged = try counts(git(diff, in: path))
         let staged = try counts(git(diff + ["--cached"], in: path))

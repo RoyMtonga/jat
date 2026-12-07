@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class TerminalGitWorkspace: ObservableObject {
@@ -12,6 +13,10 @@ final class TerminalGitWorkspace: ObservableObject {
     @Published private(set) var snapshot = TerminalGit.Snapshot()
     @Published private(set) var context: TerminalGit.Context?
     @Published private(set) var tabRepositories: [String] = []
+    @Published private(set) var branchCommits: [TerminalGit.Commit] = []
+    @Published private(set) var branchHasMore = false
+    @Published private(set) var loadingBranchHistory = false
+    @Published private(set) var branchHistoryError: String?
     @Published private(set) var commits: [TerminalGit.Commit] = []
     @Published private(set) var graph: [TerminalGit.GraphRow] = []
     @Published private(set) var refs: [String: [String]] = [:]
@@ -27,17 +32,56 @@ final class TerminalGitWorkspace: ObservableObject {
     @Published private(set) var jumpPath: String?
     @Published var draft = ""
     @Published private(set) var generatingCommitMessage = false
-    @Published private(set) var busy = false
+    @Published private var running: [String: String] = [:]
+    private var noticeActions: [String: String] = [:]
+    @Published private var notices: [String: TerminalGitNotice] = [:]
+    @Published var showingOutput = false
     @Published var error: String?
+    @Published var composerError: String?
+    @Published private(set) var refreshError: String?
+    @Published private(set) var historyError: String?
+
+    struct Authentication: Identifiable {
+        let id = UUID()
+        let commandID: UUID
+        let command: String
+        let request: TerminalGitAskPass.Request
+    }
+
+    @Published private(set) var authentication: Authentication?
+    private var activeCredentialCommands: Set<UUID> = []
+
+    func cancelAuthentication() {
+        authentication?.request.cancel()
+        authentication = nil
+    }
+
+    var activeOperation: String? { root.flatMap { running[$0] } }
+    var busy: Bool { activeOperation != nil }
+    var notice: TerminalGitNotice? { root.flatMap { notices[$0] } }
+    var noticeBelongsToComposer: Bool { root.flatMap { noticeActions[$0] } == "Commit" }
+
+    func dismissNotice() {
+        if let root { notices[root] = nil }
+    }
 
     private var drafts: [String: String] = [:]
     private var tips: [TerminalGit.Ref] = []
     private var lanes = TerminalGit.GraphLanes()
     private var version = 0
     private var historyVersion = 0
+    private var branchHistoryVersion = 0
     private var inspection: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var knownTabDirectories: Set<String>?
+
+    var selectedHistoryCommitID: String? {
+        switch inspector {
+        case .commit(let commit): return commit.id
+        case .graph: return graphCommit?.id
+        case .change, nil: return nil
+        }
+    }
 
     var workingTreeDiffTotals: TerminalGit.LineCounts? {
         let counts = snapshot.changes.compactMap(\.counts)
@@ -89,18 +133,24 @@ final class TerminalGitWorkspace: ObservableObject {
 
     private func setRoot(_ next: String?) {
         guard root != next else { return }
+        cancelAuthentication()
         if let root { drafts[root] = draft }
         root = next
         draft = next.flatMap { drafts[$0] } ?? ""
         version += 1
-        resetHistory()
+        resetGraph()
+        resetBranchHistory()
         snapshot = .init()
         context = nil
         inspect(nil)
+        showingOutput = false
         error = nil
+        composerError = nil
+        refreshError = nil
+        historyError = nil
     }
 
-    private func resetHistory() {
+    private func resetGraph() {
         historyVersion += 1
         tips = []
         refs = [:]
@@ -109,29 +159,67 @@ final class TerminalGitWorkspace: ObservableObject {
         lanes = .init()
         hasMore = false
         loadingHistory = false
+        historyError = nil
+    }
+
+    private func resetBranchHistory() {
+        branchHistoryVersion += 1
+        branchCommits = []
+        branchHasMore = false
+        loadingBranchHistory = false
+        branchHistoryError = nil
+    }
+
+    private func updateSnapshot(_ next: TerminalGit.Snapshot) {
+        if snapshot.head != next.head { resetBranchHistory() }
+        snapshot = next
     }
 
     func refresh(history: Bool) async {
         guard let root else { return }
         let generation = version
+        let includeGraph = inspector == .graph || fromGraph
         do {
             let result = try await TerminalGit.run {
                 let snapshot = try TerminalGit.snapshot(root)
-                let refs = history ? try TerminalGit.refs(root, head: snapshot.head) : []
+                let refs = includeGraph ? try TerminalGit.refs(root, head: snapshot.head) : []
                 return (snapshot, refs, try TerminalGit.context(root))
             }
             guard version == generation else { return }
-            snapshot = result.0
+            refreshError = nil
+            updateSnapshot(result.0)
             if context != result.2 { context = result.2 }
-            if history, result.1 != tips {
-                resetHistory()
+            if includeGraph, result.1 != tips {
+                resetGraph()
                 tips = result.1
                 refs = Dictionary(grouping: tips, by: \.id).mapValues { $0.map(\.name) }
             }
-            if history && commits.isEmpty { await loadHistory() }
+            if history && branchCommits.isEmpty && branchHistoryError == nil { await loadBranchHistory() }
+            if includeGraph && commits.isEmpty && historyError == nil { await loadHistory() }
         } catch is CancellationError {
         } catch {
-            if version == generation { self.error = error.localizedDescription }
+            if version == generation { refreshError = error.localizedDescription }
+        }
+    }
+
+    func loadBranchHistory() async {
+        guard let root, let head = snapshot.head, !loadingBranchHistory,
+              branchCommits.isEmpty || branchHasMore else { return }
+        let generation = branchHistoryVersion
+        let offset = branchCommits.count
+        branchHistoryError = nil
+        loadingBranchHistory = true
+        defer { if generation == branchHistoryVersion { loadingBranchHistory = false } }
+        do {
+            let result = try await TerminalGit.run {
+                try TerminalGit.history(root, refs: [.init(id: head, name: "HEAD")], offset: offset)
+            }
+            guard generation == branchHistoryVersion else { return }
+            branchCommits.append(contentsOf: result.prefix(TerminalGit.pageSize))
+            branchHasMore = result.count > TerminalGit.pageSize
+        } catch is CancellationError {
+        } catch {
+            if generation == branchHistoryVersion { branchHistoryError = error.localizedDescription }
         }
     }
 
@@ -140,6 +228,7 @@ final class TerminalGitWorkspace: ObservableObject {
         let generation = historyVersion
         let offset = commits.count
         let refs = tips
+        historyError = nil
         loadingHistory = true
         defer { if generation == historyVersion { loadingHistory = false } }
         do {
@@ -151,7 +240,7 @@ final class TerminalGitWorkspace: ObservableObject {
             hasMore = result.count > page.count
         } catch is CancellationError {
         } catch {
-            if generation == historyVersion { self.error = error.localizedDescription }
+            if generation == historyVersion { historyError = error.localizedDescription }
         }
     }
 
@@ -185,6 +274,7 @@ final class TerminalGitWorkspace: ObservableObject {
                 selectGraphCommit(nil)
             }
         }
+        showingOutput = false
         fromGraph = returningToGraph
         jumpPath = path
         inspection?.cancel()
@@ -221,14 +311,15 @@ final class TerminalGitWorkspace: ObservableObject {
     func stage(_ change: TerminalGit.Change) async {
         let paths = [change.path] + (change.previousPath.map { [$0] } ?? [])
         if change.staged {
-            await mutate(unstage(paths))
+            await mutate("Unstage", unstage(paths), target: change.path)
         } else {
-            await mutate(["add", "-A", "--"] + paths)
+            await mutate("Stage", ["add", "-A", "--"] + paths, target: change.path)
         }
     }
 
     func stageAll(staged: Bool) async {
-        await mutate(staged ? unstage(["."]) : ["add", "-A", "--", "."])
+        guard snapshot.conflicts.isEmpty else { return }
+        await mutate(staged ? "Unstage All" : "Stage All", staged ? unstage(["."]) : ["add", "-A", "--", "."])
     }
 
     private func unstage(_ paths: [String]) -> [String] {
@@ -238,15 +329,16 @@ final class TerminalGitWorkspace: ObservableObject {
 
     func commit() async {
         let message = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty, snapshot.changes.contains(where: \.staged) else { return }
-        await mutate(["commit", "-m", message], committedDraft: draft)
+        guard !message.isEmpty, snapshot.operation == nil, snapshot.conflicts.isEmpty,
+              snapshot.changes.contains(where: \.staged) else { return }
+        await mutate("Commit", ["commit", "-m", message], committedDraft: draft)
     }
 
     func generateCommitMessage(in requestedRoot: String, replacing originalDraft: String) async {
         guard root == requestedRoot, draft == originalDraft, !busy, !generatingCommitMessage else { return }
         let generation = version
         generatingCommitMessage = true
-        error = nil
+        composerError = nil
         defer { generatingCommitMessage = false }
 
         do {
@@ -266,57 +358,213 @@ final class TerminalGitWorkspace: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
-            if version == generation { self.error = error.localizedDescription }
+            if version == generation { composerError = error.localizedDescription }
         }
     }
 
     func switchBranch(_ branch: String) async {
-        guard branch != snapshot.branch, context?.branches.contains(branch) == true else { return }
-        await mutate(["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], switchingBranch: true)
+        guard canPull, branch != snapshot.branch, context?.branches.contains(branch) == true else { return }
+        await mutate("Switch Branch", ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], target: branch)
     }
 
+    private var lastFetchRemote: [String: String] = [:]
+
     func fetch(from remote: String? = nil) async {
+        guard let root, !busy else { return }
+        if context?.remotes.isEmpty == true {
+            notices[root] = .init("This repository has no Git remotes.", recovery: .terminal)
+            return
+        }
         if let remote, context?.remotes.contains(remote) != true { return }
-        await mutate(remote.map { ["fetch", $0] } ?? ["fetch"])
+        lastFetchRemote[root] = remote
+        await mutate("Fetch", remote.map { ["fetch", "--", $0] } ?? ["fetch"], target: remote, remote: true)
+    }
+
+    func retryFetch() async {
+        guard let root else { return }
+        await fetch(from: lastFetchRemote[root])
+    }
+
+    var canPull: Bool { snapshot.operation == nil && snapshot.conflicts.isEmpty }
+
+    var canRebase: Bool {
+        canPull && snapshot.upstream != nil && snapshot.changes.allSatisfy { $0.status == "?" }
     }
 
     func pull(rebase: Bool = false) async {
-        await mutate(rebase ? ["pull", "--rebase"] : ["pull", "--ff-only"])
+        guard canPull else { return }
+        let action = rebase ? "Pull (Rebase)" : "Pull"
+        await mutate(action, rebase ? ["pull", "--rebase"] : ["pull", "--ff-only"],
+                     target: snapshot.upstream, remote: true)
     }
 
     func push() async {
-        await mutate(["push"])
+        await mutate("Push", ["push", "--porcelain"], remote: true)
     }
 
-    func push(to remote: String) async {
-        guard context?.remotes.contains(remote) == true,
-              !snapshot.branch.isEmpty, snapshot.branch != "(detached)" else { return }
-        await mutate(["push", remote, "HEAD:refs/heads/\(snapshot.branch)"])
-    }
-
-    func forcePush() async {
-        await mutate(["push", "--force-with-lease"])
-    }
-
-    private func mutate(_ args: [String], committedDraft: String? = nil, switchingBranch: Bool = false) async {
-        guard let root, !busy else { return }
-        busy = true
-        error = nil
-        let generation = version
-        defer { busy = false }
-        do {
-            _ = try await TerminalGit.run { try TerminalGit.git(args, in: root, readOnly: false) }
-            if switchingBranch, generation == version, case .change = inspector {
-                inspect(nil)
+    func push(to remote: String, publish: Bool = false) async {
+        guard context?.remotes.contains(remote) == true, canPushToRemote,
+              let head = snapshot.head else { return }
+        let ref = "refs/heads/\(snapshot.branch)"
+        let flags = publish ? ["--set-upstream"] : []
+        await mutate(publish ? "Publish Branch" : "Push",
+                     ["push", "--porcelain"] + flags + ["--", remote, "\(ref):\(ref)"],
+                     target: "\(remote)/\(snapshot.branch)", remote: true) { root in
+            let state = try TerminalGit.snapshot(root)
+            guard state.head == head, "refs/heads/" + state.branch == ref,
+                  !publish || state.upstream == nil else {
+                throw TerminalGit.Failure(message: "The branch or its upstream changed. Review the target and try again.")
             }
-            if let committedDraft {
-                if generation == version && draft == committedDraft { draft = "" }
-                if drafts[root] == committedDraft { drafts[root] = "" }
+        }
+    }
+
+    func prepareForcePush() async -> TerminalGit.PushTarget? {
+        guard let root, !busy else { return nil }
+        do {
+            let target = try await TerminalGit.run { try TerminalGit.forcePushTarget(in: root) }
+            guard self.root == root else { return nil }
+            if target == nil {
+                notices[root] = .init("Force Push needs a fetched upstream branch.", recovery: .fetch)
+            }
+            return target
+        } catch {
+            if self.root == root { notices[root] = .init(error.localizedDescription) }
+            return nil
+        }
+    }
+
+    func forcePush(_ target: TerminalGit.PushTarget, in requestedRoot: String) async {
+        guard root == requestedRoot, let expected = target.expectedRemoteHead else { return }
+        await mutate("Force Push", [
+            "push", "--porcelain", "--no-follow-tags", "--force-with-lease=\(target.branchRef):\(expected)",
+            "--", target.remote, "\(target.localHead):\(target.branchRef)"
+        ], target: "\(target.remote)/\(target.branch)", remote: true) { root in
+            guard try TerminalGit.forcePushTarget(in: root) == target else {
+                throw TerminalGit.Failure(message: "The force-push target changed. Review it and confirm again.")
+            }
+        }
+    }
+
+    struct RecoveryTarget {
+        let root: String
+        let operation: TerminalGit.OperationState
+        let head: String?
+    }
+
+    var recoveryTarget: RecoveryTarget? {
+        guard let root, let operation = snapshot.operation else { return nil }
+        return .init(root: root, operation: operation, head: snapshot.head)
+    }
+
+    func recover(_ target: RecoveryTarget, abort: Bool) async {
+        guard root == target.root else { return }
+        // Keep the prepared message when continuing without an interactive editor.
+        let args = abort ? [target.operation.kind.rawValue, "--abort"]
+            : ["-c", "core.editor=/usr/bin/true", target.operation.kind.rawValue, "--continue"]
+        await mutate("\(abort ? "Abort" : "Continue") \(target.operation.kind.title)", args) { root in
+            let state = try TerminalGit.snapshot(root)
+            guard state.operation == target.operation, state.head == target.head else {
+                throw TerminalGit.Failure(message: "The operation changed. Review its current state and try again.")
+            }
+            guard abort || state.conflicts.isEmpty else {
+                throw TerminalGit.Failure(message: "Resolve and stage all conflicted files before continuing.")
+            }
+        }
+    }
+
+    private func mutate(
+        _ action: String, _ args: [String], target: String? = nil, remote: Bool = false,
+        committedDraft: String? = nil, validate: @escaping @Sendable (String) throws -> Void = { _ in }
+    ) async {
+        guard let root, !busy else { return }
+        let target = target ?? (snapshot.branch.isEmpty ? root : snapshot.branch)
+        running[root] = "\(action) · \(TerminalGit.CommandResult.redact(target))"
+        noticeActions[root] = action
+        notices[root] = nil
+        if action == "Commit" { composerError = nil }
+        let generation = version
+        let hadBranchHistory = !branchCommits.isEmpty || loadingBranchHistory
+        let output = TerminalGitOutput.shared
+        let id = output.start(action: action, target: target, root: root, arguments: args)
+        if remote { activeCredentialCommands.insert(id) }
+        defer {
+            running[root] = nil
+            activeCredentialCommands.remove(id)
+            if authentication?.commandID == id { authentication = nil }
+        }
+        do {
+            let (result, state) = try await TerminalGit.runWrite(in: root) { [weak self] in
+                try validate(root)
+                let askPass: TerminalGitAskPass?
+                if remote {
+                    askPass = try TerminalGitAskPass { [weak self] request in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.root == root, self.activeCredentialCommands.contains(id) else {
+                                request.cancel()
+                                return
+                            }
+                            let command = TerminalGit.CommandResult.redact((["git"] + args).joined(separator: " "))
+                            self.authentication = .init(commandID: id, command: command, request: request)
+                        }
+                    }
+                } else {
+                    askPass = nil
+                }
+                defer { askPass?.finish() }
+                let result = try TerminalGit.command(args, in: root, readOnly: false,
+                                                     timeout: remote ? 120 : 60, outputLimit: 64 * 1024,
+                                                     askPass: askPass)
+                return (result, try? TerminalGit.snapshot(root))
+            }
+            if authentication?.commandID == id { authentication = nil }
+            output.finish(id, in: root, result: result)
+            if version == generation, let state { updateSnapshot(state) }
+            if result.succeeded {
+                if action == "Switch Branch", generation == version, case .change = inspector { inspect(nil) }
+                if let committedDraft {
+                    if self.root == root && draft == committedDraft { draft = "" }
+                    if drafts[root] == committedDraft { drafts[root] = "" }
+                }
+                let message = successNotice(action, result: result, state: state, target: target)
+                notices[root] = message
+                Task {
+                    try? await Task.sleep(for: .seconds(5))
+                    if notices[root] == message { notices[root] = nil }
+                }
+            } else if result.cancelled {
+                notices[root] = .init("Sign-in canceled. Repository status was refreshed.")
+            } else {
+                notices[root] = .failure(action: action, result: result, snapshot: state)
             }
         } catch {
-            if generation == version { self.error = error.localizedDescription }
+            let description = TerminalGit.CommandResult.redact(error.localizedDescription)
+            output.finish(id, in: root, result: nil, error: description)
+            notices[root] = .init(description)
         }
-        if generation == version { await refresh(history: !tips.isEmpty) }
+        if self.root == root { await refresh(history: hadBranchHistory) }
+    }
+
+    private func successNotice(
+        _ action: String, result: TerminalGit.CommandResult, state: TerminalGit.Snapshot?, target: String
+    ) -> TerminalGitNotice {
+        let log = String(decoding: result.stdout, as: UTF8.self).lowercased()
+        let message: String
+        if state?.operation != nil && action.hasPrefix("Continue") {
+            message = "Git is still in progress. Review the current state."
+        } else if log.contains("already up to date") || log.contains("[up to date]") {
+            message = "Already up to date."
+        } else {
+            switch action {
+            case "Fetch": message = "Fetch complete."
+            case "Pull", "Pull (Rebase)": message = "Pull complete."
+            case "Push", "Force Push": message = "Push complete."
+            case "Publish Branch": message = "Branch published."
+            case "Commit": message = "Committed staged changes."
+            case "Switch Branch": message = "Switched to \(target)."
+            default: message = "\(action) complete."
+            }
+        }
+        return .init(message, failed: false)
     }
 }
 
@@ -324,7 +572,16 @@ struct TerminalGitSidebar: View {
     @ObservedObject var model: TerminalGitWorkspace
     @Binding var history: Bool
     @Binding var pinnedRepository: String
+    @AppStorage("SidebarRecentRepositories", store: UserDefaults.ghostty)
+    private var recentRepositoryData = Data()
+    @State private var showingRepositoryPicker = false
+    let openTerminal: (String?) -> Void
+    @State private var forceConfirmation: (root: String, target: TerminalGit.PushTarget)?
     @State private var confirmingForcePush = false
+    @State private var abortConfirmation: TerminalGitWorkspace.RecoveryTarget?
+    @State private var confirmingAbort = false
+    @State private var publishingRoot: String?
+    @State private var confirmingPublish = false
     @State private var confirmingDraftReplacement = false
     @State private var draftToReplace: (root: String, message: String)?
 
@@ -338,6 +595,10 @@ struct TerminalGitSidebar: View {
                 )
                 .frame(maxWidth: .infinity)
 
+                if model.recoveryTarget != nil || !model.snapshot.conflicts.isEmpty {
+                    recoveryBanner
+                }
+
                 if history {
                     Button {
                         model.inspect(.graph)
@@ -348,18 +609,31 @@ struct TerminalGitSidebar: View {
                     }
                     .buttonStyle(.bordered)
                     .task(id: model.root) { await model.refresh(history: true) }
+                    if let error = model.branchHistoryError {
+                        GitInlineRetry(message: "Couldn’t load history.", details: error) {
+                            Task { await model.loadBranchHistory() }
+                        }
+                    }
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(model.commits) { commit in
-                                Button { model.inspect(.commit(commit)) } label: { commitLabel(commit) }
+                            ForEach(model.branchCommits) { commit in
+                                let selected = model.selectedHistoryCommitID == commit.id
+                                Button { model.inspect(.commit(commit)) } label: {
+                                    commitLabel(commit)
+                                        .padding(.horizontal, 7)
+                                        .background(selected ? Color.accentColor.opacity(0.22) : .clear,
+                                                    in: RoundedRectangle(cornerRadius: 6))
+                                        .contentShape(Rectangle())
+                                }
                                     .buttonStyle(.plain)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
                             }
-                            if model.hasMore {
-                                Button("Load More") { Task { await model.loadHistory() } }
-                                    .disabled(model.loadingHistory)
+                            if model.branchHasMore {
+                                Button("Load More") { Task { await model.loadBranchHistory() } }
+                                    .disabled(model.loadingBranchHistory)
                             }
-                            if model.loadingHistory { ProgressView().controlSize(.small) }
-                            if model.commits.isEmpty && !model.loadingHistory {
+                            if model.loadingBranchHistory { ProgressView().controlSize(.small) }
+                            if model.branchCommits.isEmpty && !model.loadingBranchHistory {
                                 Text("No commits").foregroundStyle(.secondary)
                             }
                         }
@@ -377,23 +651,126 @@ struct TerminalGitSidebar: View {
                 Spacer()
             }
             if let error = model.error {
-                Text(error).font(.caption).foregroundStyle(.red).lineLimit(4).help(error)
-                Button("Dismiss") { model.error = nil }.buttonStyle(.plain)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(TerminalGit.CommandResult.redact(error)).font(.caption).textSelection(.enabled)
+                    HStack {
+                        Button("Open in Terminal") { openTerminal(model.root) }
+                        Button("Dismiss") { model.error = nil }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            if let error = model.refreshError {
+                GitInlineRetry(message: "Couldn’t refresh. Showing the last available status.", details: error) {
+                    Task { await model.refresh(history: history) }
+                }
+            }
+            if let status = model.activeOperation {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(status).font(.caption).lineLimit(1).help(status)
+                    Spacer(minLength: 0)
+                    Button("Git Output") { model.showingOutput = true }
+                        .controlSize(.small)
+                }
+            }
+            if let notice = model.notice, history || !model.noticeBelongsToComposer {
+                noticeView(notice)
             }
         }
         .padding(.horizontal, 8)
-        .confirmationDialog(
-            "Force push current branch?",
-            isPresented: $confirmingForcePush,
-            titleVisibility: .visible
-        ) {
+        .onAppear { rememberRepository(model.root) }
+        .onChange(of: model.root) { root in rememberRepository(root) }
+        .confirmationDialog("Force push?", isPresented: $confirmingForcePush,
+                            titleVisibility: .visible, presenting: forceConfirmation) { confirmation in
             Button("Force Push", role: .destructive) {
-                Task { await model.forcePush() }
+                Task { await model.forcePush(confirmation.target, in: confirmation.root) }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Jat will use --force-with-lease to protect remote commits you have not fetched.")
+        } message: { confirmation in
+            let target = TerminalGit.CommandResult.redact("\(confirmation.target.remote)/\(confirmation.target.branch)")
+            Text("Rewrite \(target) with the local branch history? Git will check that the remote tip hasn’t changed.")
         }
+    }
+
+    private func noticeView(_ notice: TerminalGitNotice) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(notice.message, systemImage: notice.failed ? "exclamationmark.circle" : "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(notice.failed ? Color(nsColor: .systemOrange) : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            if notice.failed {
+                ViewThatFits(in: .horizontal) {
+                    HStack { noticeActions(notice) }
+                    VStack(alignment: .leading, spacing: 4) { noticeActions(notice) }
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func noticeActions(_ notice: TerminalGitNotice) -> some View {
+        switch notice.recovery {
+        case .terminal: Button("Open in Terminal") { openTerminal(model.root) }
+        case .changes: Button("Review Changes") { history = false; model.inspect(nil) }
+        case .rebase:
+            Button("Pull (Rebase)") { Task { await model.pull(rebase: true) } }
+                .disabled(model.busy || !model.canRebase)
+        case .publish:
+            Button("Publish Branch…") { requestPublish() }.disabled(model.busy || remotes.isEmpty || !model.canPushToRemote)
+        case .fetch: Button("Fetch") { Task { await model.fetch() } }.disabled(model.busy)
+        case .retryFetch: Button("Retry") { Task { await model.retryFetch() } }.disabled(model.busy)
+        case nil: EmptyView()
+        }
+        Button("Git Output") { model.showingOutput = true }
+        Button { model.dismissNotice() } label: { Image(systemName: "xmark") }
+            .accessibilityLabel("Dismiss Git Message")
+    }
+
+    private var recoveryBanner: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let target = model.recoveryTarget {
+                Label("\(target.operation.kind.title) in progress", systemImage: "exclamationmark.triangle")
+                    .font(.callout.weight(.semibold))
+                if !model.snapshot.conflicts.isEmpty {
+                    Text("Resolve and stage \(model.snapshot.conflicts.count) conflicted files.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if history { Button("Show Conflicts") { history = false } }
+                }
+                HStack {
+                    Button("Continue") { Task { await model.recover(target, abort: false) } }
+                        .disabled(model.busy || !model.snapshot.conflicts.isEmpty)
+                    Button("Abort…") {
+                        abortConfirmation = target
+                        confirmingAbort = true
+                    }
+                    .disabled(model.busy)
+                }
+            } else {
+                Label("Unresolved conflicts", systemImage: "exclamationmark.triangle").font(.callout.weight(.semibold))
+                if history { Button("Show Conflicts") { history = false } }
+            }
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(nsColor: .systemOrange).opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .confirmationDialog("Abort Git operation?", isPresented: $confirmingAbort,
+                            titleVisibility: .visible, presenting: abortConfirmation) { target in
+            Button("Abort \(target.operation.kind.title)", role: .destructive) {
+                Task { await model.recover(target, abort: true) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Aborting discards conflict resolution work for this operation.")
+        }
+    }
+
+    private func requestPublish() {
+        publishingRoot = model.root
+        confirmingPublish = publishingRoot != nil
     }
 
     private var contextPicker: some View {
@@ -414,38 +791,63 @@ struct TerminalGitSidebar: View {
         }
         .font(.callout)
         .disabled(model.busy)
+        .popover(isPresented: $showingRepositoryPicker, arrowEdge: .top) {
+            TerminalGitRepositoryPicker(
+                open: model.tabRepositories,
+                recent: recentRepositories,
+                selectedPath: model.root,
+                followsTerminal: pinnedRepository.isEmpty,
+                select: selectRepository,
+                follow: {
+                    showingRepositoryPicker = false
+                    pinnedRepository = ""
+                },
+                choose: {
+                    showingRepositoryPicker = false
+                    chooseRepository()
+                }
+            )
+        }
     }
 
     private var repositoryMenu: some View {
         let repository = model.context?.repository ?? model.root
-        let paths = Set(model.tabRepositories + (model.root.map { [$0] } ?? [])).sorted()
-        return Menu {
-            Button {
-                pinnedRepository = ""
-            } label: {
-                if pinnedRepository.isEmpty { Label("Follow Terminal", systemImage: "checkmark") }
-                else { Text("Follow Terminal") }
-            }
-            if !paths.isEmpty {
-                Divider()
-                ForEach(paths, id: \.self) { path in
-                    Button {
-                        pinnedRepository = path
-                    } label: {
-                        if model.root == path { Label(path, systemImage: "checkmark") }
-                        else { Text(path) }
-                    }
-                }
-            }
-            Divider()
-            Button("Choose Repository…", action: chooseRepository)
+        return Button {
+            showingRepositoryPicker.toggle()
         } label: {
             contextLabel(repository.map(pathName) ?? "Repository", icon: "folder")
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .accessibilityLabel("Repository")
+        .accessibilityValue(repository.map(pathName) ?? "")
         .help(repository ?? "Choose a Git repository")
+    }
+
+    private var recentRepositories: [String] {
+        (try? JSONDecoder().decode([String].self, from: recentRepositoryData)) ?? []
+    }
+
+    private func rememberRepository(_ root: String?) {
+        guard let root, recentRepositories.first != root else { return }
+        let ordered = Array(([root] + recentRepositories.filter { $0 != root }).prefix(20))
+        if let data = try? JSONEncoder().encode(ordered) { recentRepositoryData = data }
+    }
+
+    private func selectRepository(_ path: String) {
+        showingRepositoryPicker = false
+        Task {
+            do {
+                guard let root = try await TerminalGit.run({ try TerminalGit.resolve(path) }) else {
+                    model.error = "This folder is no longer a Git repository. Choose a different folder."
+                    return
+                }
+                pinnedRepository = root
+                rememberRepository(root)
+            } catch {
+                model.error = TerminalGit.CommandResult.redact(error.localizedDescription)
+            }
+        }
     }
 
     private var branchMenu: some View {
@@ -517,13 +919,71 @@ struct TerminalGitSidebar: View {
                     if staged.isEmpty && unstaged.isEmpty {
                         Text("Working tree clean").foregroundStyle(.secondary)
                     }
+                    if let root = model.root, !model.snapshot.conflicts.isEmpty {
+                        conflicts(root: root, changes: unstaged.filter { $0.status == "U" })
+                    }
                     changeGroup("Staged", staged, action: "Unstage All", staged: true)
-                    changeGroup("Unstaged", unstaged, action: "Stage All", staged: false)
+                    changeGroup("Unstaged", unstaged.filter { $0.status != "U" }, action: "Stage All", staged: false)
                 }
             }
-            fetchSplitButton
+            remoteSplitButton
                 .frame(maxWidth: .infinity, alignment: .trailing)
             commitComposer(hasStagedChanges: !staged.isEmpty)
+            if let notice = model.notice, model.noticeBelongsToComposer { noticeView(notice) }
+        }
+        .confirmationDialog("Publish branch to remote", isPresented: $confirmingPublish,
+                            titleVisibility: .visible, presenting: publishingRoot) { root in
+            ForEach(remotes, id: \.self) { remote in
+                Button(remote) {
+                    Task {
+                        guard model.root == root else { return }
+                        await model.push(to: remote, publish: true)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Push the current branch and set its upstream.")
+        }
+    }
+
+    private func conflicts(root: String, changes: [TerminalGit.Change]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Conflicts (\(changes.count))").font(.caption.bold())
+            ForEach(changes) { change in
+                HStack {
+                    Button {
+                        openConflict(change.path, in: root)
+                    } label: {
+                        Label(change.path, systemImage: "exclamationmark.triangle")
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open \(change.path) in your editor")
+                    Spacer(minLength: 4)
+                    Button("Stage") { Task { await model.stage(change) } }
+                        .controlSize(.small).disabled(model.busy)
+                }
+            }
+        }
+    }
+
+    private func openConflict(_ path: String, in root: String) {
+        let file = URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent(path).resolvingSymlinksInPath()
+        let workspace = NSWorkspace.shared
+        guard file.path.hasPrefix(root + "/"),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let editor = workspace.urlForApplication(toOpen: UTType.plainText) else {
+            model.error = "Couldn’t open \(path) in the text editor. Review it in a terminal."
+            return
+        }
+        workspace.open([file], withApplicationAt: editor, configuration: .init()) { _, error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                guard model.root == root else { return }
+                model.error = "Couldn’t open \(path) in the text editor. Review it in a terminal."
+            }
         }
     }
 
@@ -544,6 +1004,19 @@ struct TerminalGitSidebar: View {
                 .lineLimit(4...7)
                 .padding(10)
 
+            if let error = model.composerError {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(TerminalGit.CommandResult.redact(error)).font(.caption)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { model.composerError = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Dismiss Commit Message Error")
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            }
             HStack {
                 Button(action: requestCommitMessage) {
                     if model.generatingCommitMessage {
@@ -556,14 +1029,14 @@ struct TerminalGitSidebar: View {
                     }
                 }
                 .controlSize(.small)
-                .disabled(model.busy || model.generatingCommitMessage || !hasStagedChanges)
+                .disabled(model.busy || model.generatingCommitMessage || !model.canPull || !hasStagedChanges)
                 .accessibilityLabel(model.generatingCommitMessage ? "Generating commit message" : "Generate Commit Message")
                 .help("Generate a commit message with Codex using the staged diff")
 
                 Spacer()
                 Button("Commit Staged") { Task { await model.commit() } }
                     .controlSize(.small)
-                    .disabled(model.busy || model.generatingCommitMessage || !hasStagedChanges
+                    .disabled(model.busy || model.generatingCommitMessage || !model.canPull || !hasStagedChanges
                               || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal, 8)
@@ -596,12 +1069,63 @@ struct TerminalGitSidebar: View {
         }
     }
 
-    private var fetchSplitButton: some View {
-        HStack(spacing: 0) {
+    private enum RemotePrimaryAction {
+        case fetch, publish, pull(Int), push(Int)
+
+        var title: String {
+            switch self {
+            case .fetch: "Fetch"
+            case .publish: "Publish…"
+            case .pull(let count): "\(count.formatted()) Pull"
+            case .push(let count): "\(count.formatted()) Push"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .fetch: "arrow.clockwise"
+            case .publish, .push: "arrow.up"
+            case .pull: "arrow.down"
+            }
+        }
+    }
+
+    private var remotePrimaryAction: RemotePrimaryAction {
+        let branch = model.snapshot
+        guard model.refreshError == nil, model.canPull, model.canPushToRemote,
+              branch.head != nil, !remotes.isEmpty else { return .fetch }
+        guard branch.upstream != nil else { return .publish }
+        guard let ahead = branch.ahead, let behind = branch.behind else { return .fetch }
+        if ahead > 0 && behind == 0 { return .push(ahead) }
+        if behind > 0 && ahead == 0 { return .pull(behind) }
+        return .fetch
+    }
+
+    private func remoteActionHelp(_ action: RemotePrimaryAction) -> String {
+        switch action {
+        case .fetch:
+            if let ahead = model.snapshot.ahead, let behind = model.snapshot.behind, ahead > 0, behind > 0 {
+                return "Branches have diverged. Fetch updates or choose how to reconcile them from the menu."
+            }
+            return "Fetch from the configured remote"
+        case .publish: return "Choose a remote and set the branch’s upstream"
+        case .pull(let count): return "Pull · \(count.formatted()) behind upstream"
+        case .push(let count): return "Push · \(count.formatted()) ahead of upstream"
+        }
+    }
+
+    private var remoteSplitButton: some View {
+        let action = remotePrimaryAction
+        return HStack(spacing: 0) {
             Button {
-                Task { await model.fetch() }
+                switch action {
+                case .fetch: Task { await model.fetch() }
+                case .publish: requestPublish()
+                case .pull: Task { await model.pull() }
+                case .push: Task { await model.push() }
+                }
             } label: {
-                Label("Fetch", systemImage: "arrow.clockwise")
+                Label(action.title, systemImage: action.icon)
                     .font(.caption)
                     .padding(.horizontal, 7)
                     .frame(height: 22)
@@ -609,7 +1133,7 @@ struct TerminalGitSidebar: View {
             }
             .buttonStyle(.plain)
             .disabled(model.busy)
-            .help("Fetch from the configured remote")
+            .help(remoteActionHelp(action))
 
             Rectangle()
                 .fill(Color.primary.opacity(0.13))
@@ -634,12 +1158,12 @@ struct TerminalGitSidebar: View {
                 Button("Pull", systemImage: "arrow.down") {
                     Task { await model.pull() }
                 }
-                .disabled(model.busy)
+                .disabled(model.busy || !model.canPull)
 
                 Button("Pull (Rebase)") {
                     Task { await model.pull(rebase: true) }
                 }
-                .disabled(model.busy)
+                .disabled(model.busy || !model.canPull)
 
                 Divider()
 
@@ -655,10 +1179,22 @@ struct TerminalGitSidebar: View {
                 }
                 .disabled(model.busy || remotes.isEmpty || !model.canPushToRemote)
 
-                Button("Force Push", systemImage: "arrow.up.to.line") {
-                    confirmingForcePush = true
+                if model.snapshot.upstream == nil && model.canPushToRemote {
+                    Button("Publish Branch…") { requestPublish() }
+                        .disabled(model.busy || remotes.isEmpty)
                 }
-                .disabled(model.busy)
+
+                Button("Force Push", systemImage: "arrow.up.to.line") {
+                    Task {
+                        guard let root = model.root, let target = await model.prepareForcePush(), model.root == root else { return }
+                        forceConfirmation = (root, target)
+                        confirmingForcePush = true
+                    }
+                }
+                .disabled(model.busy || !model.canPushToRemote)
+
+                Divider()
+                Button("Show Git Output") { model.showingOutput = true }
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
@@ -705,7 +1241,7 @@ struct TerminalGitSidebar: View {
                     Spacer(minLength: 0)
                     Button(action) { Task { await model.stageAll(staged: staged) } }
                         .controlSize(.small)
-                        .disabled(model.busy)
+                        .disabled(model.busy || !model.snapshot.conflicts.isEmpty)
                 }
                 ForEach(items) { item in
                     HStack(spacing: 5) {
@@ -784,7 +1320,7 @@ private struct TerminalGitViewPicker: NSViewRepresentable {
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.history = $history
-        control.setLabel("Changes (\(changeCount))", forSegment: 0)
+        control.setLabel(changeCount == 0 ? "Changes" : "Changes (\(changeCount))", forSegment: 0)
         control.selectedSegment = history ? 1 : 0
     }
 
