@@ -4,11 +4,16 @@
 
 # Jat
 
-Just Another Terminal is a macOS fork of [Ghostty](https://github.com/ghostty-org/ghostty) with a resizable vertical tab sidebar and inline suggestions from local zsh history.
+Just Another Terminal is a macOS fork of [Ghostty](https://github.com/ghostty-org/ghostty) with vertical tabs, a Git workspace, and inline suggestions from local zsh history.
 
-- Press **⌘B** to hide or show the sidebar. Drag its divider to resize it.
-- Use the title-bar arrows to move between adjacent tabs, or **+** to open a new one.
-- In an interactive zsh session, type the start of a previous command. Press **Tab** to accept a visible suggestion. Press **Return** to run the command. Tab uses your regular completion when there’s no suggestion.
+## What you can do
+
+- **Vertical tabs.** Press **⌘B** to show or hide the sidebar, drag its divider to resize it, and use the title bar arrows to switch tabs. Tab icons follow the tool running in the focused pane.
+- **Git in the sidebar.** Use the Git button in the sidebar footer to stage changes, commit, fetch, pull, or push. Browse commit history and open unified or split diffs from the graph.
+- **Commit drafts with Codex.** With Codex CLI signed in, click the sparkles button in the commit composer to draft a message from the staged changes. Review and edit it before committing.
+- **Shell suggestions.** In interactive zsh, type the beginning of a command from your history. Press **Tab** to accept a visible suggestion and **Return** to run the command. When no suggestion is visible, **Tab** uses your regular completion.
+
+See the [Jat user guide](docs/jat-guide.md) for tab icons, Git controls, and Codex setup.
 
 ## Build on macOS
 
