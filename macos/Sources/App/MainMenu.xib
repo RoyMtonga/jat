@@ -338,6 +338,11 @@
                                     <action selector="toggleVerticalTabs:" target="-1" id="Ver-Ta-b02"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Switch Sidebar View" keyEquivalent="B" id="Sid-Vw-001">
+                                <connections>
+                                    <action selector="switchSidebarView:" target="-1" id="Sid-Vw-002"/>
+                                </connections>
+                            </menuItem>
                             <menuItem title="Change Tab Title..." id="iac-lh-Cl7">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>

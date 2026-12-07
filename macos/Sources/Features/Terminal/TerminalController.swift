@@ -1563,6 +1563,15 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         defaults.set(!VerticalTabPreferences.isVisible, forKey: VerticalTabPreferences.key)
     }
 
+    @IBAction func switchSidebarView(_ sender: Any?) {
+        let defaults = UserDefaults.ghostty
+        defaults.set(!defaults.bool(forKey: VerticalTabPreferences.gitModeKey),
+                     forKey: VerticalTabPreferences.gitModeKey)
+        if !VerticalTabPreferences.isVisible {
+            defaults.set(true, forKey: VerticalTabPreferences.key)
+        }
+    }
+
     @IBAction func closeTab(_ sender: Any?) {
         guard let window = window else { return }
         guard window.tabGroup?.windows.count ?? 0 > 1 else {
@@ -1988,6 +1997,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 @MainActor
 enum VerticalTabPreferences {
     static let key = "VerticalTabsVisible"
+    static let gitModeKey = "SidebarGitMode"
     static let widthKey = "VerticalTabsWidth"
     static let defaultWidth = 176.0
 
@@ -2127,6 +2137,8 @@ private struct VerticalTabLayout<Content: View>: View {
         let id: ObjectIdentifier
         let title: String
         let selected: Bool
+        let terminals: Set<String>
+        let focusedTerminal: String?
     }
 
     weak var controller: TerminalController?
@@ -2138,10 +2150,11 @@ private struct VerticalTabLayout<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = VerticalTabPreferences.isVisible
     @State private var tabs: [Tab] = []
+    @State private var tabActivity = TerminalTabActivity.Snapshot()
     @State private var hoveredTab: Tab.ID?
     @State private var nativeFullscreen = false
     @StateObject private var git = TerminalGitWorkspace()
-    @AppStorage("SidebarGitMode", store: UserDefaults.ghostty) private var gitMode = false
+    @AppStorage(VerticalTabPreferences.gitModeKey, store: UserDefaults.ghostty) private var gitMode = false
     @AppStorage("SidebarGitHistory", store: UserDefaults.ghostty) private var gitHistory = false
     @AppStorage("SidebarPinnedRepository", store: UserDefaults.ghostty) private var pinnedRepository = ""
     @State private var gitDirectory: String?
@@ -2174,6 +2187,10 @@ private struct VerticalTabLayout<Content: View>: View {
         dragWidth ?? VerticalTabPreferences.clampedWidth(savedWidth)
     }
 
+    private var visibleTabTerminals: Set<String> {
+        visible && !gitMode ? Set(tabs.flatMap(\.terminals)) : []
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if nativeFullscreen, let controller {
@@ -2184,6 +2201,23 @@ private struct VerticalTabLayout<Content: View>: View {
         .onAppear {
             updateNativeFullscreen(controller?.window?.styleMask.contains(.fullScreen) == true)
             refresh()
+        }
+        .task(id: visibleTabTerminals) {
+            let terminals = visibleTabTerminals
+            guard !terminals.isEmpty else {
+                tabActivity = .init()
+                return
+            }
+            while !Task.isCancelled {
+                let activity = await TerminalTabActivity.shared.snapshot()
+                guard !Task.isCancelled, terminals == visibleTabTerminals else { return }
+                let matching = TerminalTabActivity.Snapshot(
+                    addresses: activity.addresses.filter { terminals.contains($0.key) },
+                    foregroundTools: activity.foregroundTools.filter { terminals.contains($0.key) }
+                )
+                if tabActivity != matching { tabActivity = matching }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
             guard let window = controller?.window, notification.object as? NSWindow === window else { return }
@@ -2446,11 +2480,18 @@ private struct VerticalTabLayout<Content: View>: View {
 
     private func tabRow(_ tab: Tab) -> some View {
         let hovered = hoveredTab == tab.id
-        let title = Text(tab.title)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .padding(.trailing, 22)
-            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+        let addresses = Set(tab.terminals.flatMap { tabActivity.addresses[$0] ?? [] }).sorted()
+        let tool = tab.focusedTerminal.flatMap { tabActivity.foregroundTools[$0] }
+        let details = [tab.title, tool?.displayName, addresses.isEmpty ? nil : addresses.joined(separator: "\n")]
+            .compactMap { $0 }.joined(separator: "\n")
+        let title = HStack(spacing: 7) {
+            tabIcon(tool)
+            Text(tab.title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.trailing, 22)
+        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
 
         return Group {
             if tab.selected {
@@ -2474,8 +2515,14 @@ private struct VerticalTabLayout<Content: View>: View {
                 .buttonStyle(.plain)
             }
         }
+        .accessibilityLabel(tab.title)
+        .accessibilityValue(
+            [tool?.displayName.map { "\($0) running" },
+             addresses.isEmpty ? nil : "Listening at \(addresses.joined(separator: ", "))"]
+                .compactMap { $0 }.joined(separator: ". ")
+        )
         .accessibilityAddTraits(tab.selected ? .isSelected : [])
-        .help(tab.title)
+        .help(details)
         .overlay(alignment: .trailing) {
             if hovered {
                 Button {
@@ -2491,6 +2538,14 @@ private struct VerticalTabLayout<Content: View>: View {
                 .padding(.trailing, 5)
                 .accessibilityLabel("Close \(tab.title)")
                 .help("Close Tab")
+            } else if !addresses.isEmpty {
+                Circle()
+                    .fill(Color(nsColor: .systemGreen))
+                    .frame(width: 6, height: 6)
+                    .frame(width: 22, height: 24)
+                    .padding(.trailing, 5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .contentShape(Rectangle())
@@ -2505,6 +2560,27 @@ private struct VerticalTabLayout<Content: View>: View {
             Button("Rename Tab…") { select(tab)?.promptTabTitle() }
             Button("Close Tab") { select(tab)?.closeTab(nil) }
         }
+    }
+
+    private func tabIcon(_ tool: TerminalTabActivity.Tool?) -> some View {
+        Group {
+            if tool == .shell {
+                Text(">_")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            } else if let name = tool?.assetName, let image = NSImage(named: name) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: "terminal")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 14, height: 14)
+        .accessibilityHidden(true)
     }
 
     @discardableResult
@@ -2524,8 +2600,16 @@ private struct VerticalTabLayout<Content: View>: View {
         for case let window as TerminalWindow in group {
             window.syncVerticalTabBar()
         }
-        let snapshot = group.map {
-            Tab(id: ObjectIdentifier($0), title: $0.title.isEmpty ? "Terminal" : $0.title, selected: $0 === selected)
+        let snapshot = group.map { window in
+            let terminal = window.windowController as? TerminalController
+            @MainActor func ttyName(_ surface: Ghostty.SurfaceView) -> String? {
+                surface.surfaceModel?.ttyName?.split(separator: "/").last.map(String.init)
+            }
+            let terminals = terminal?.surfaceTree.compactMap { ttyName($0) } ?? []
+            let focusedTerminal = terminal?.focusedSurface.flatMap { ttyName($0) } ?? terminals.first
+            return Tab(id: ObjectIdentifier(window), title: window.title.isEmpty ? "Terminal" : window.title,
+                       selected: window === selected, terminals: Set(terminals),
+                       focusedTerminal: focusedTerminal)
         }
         if tabs != snapshot { tabs = snapshot }
     }
@@ -2538,6 +2622,9 @@ extension TerminalController {
         switch item.action {
         case #selector(toggleVerticalTabs):
             item.state = VerticalTabPreferences.isVisible ? .on : .off
+            return window != nil
+
+        case #selector(switchSidebarView):
             return window != nil
 
         case #selector(closeTabsOnTheRight):
