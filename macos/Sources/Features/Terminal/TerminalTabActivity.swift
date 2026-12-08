@@ -5,7 +5,7 @@ actor TerminalTabActivity {
     static let shared = TerminalTabActivity()
 
     enum Tool: String, Equatable, Sendable {
-        case shell, bun, pnpm, npm, node, claude, codex
+        case shell, bun, pnpm, npm, node, dotnet, next, vite, claude, codex
 
         var displayName: String? {
             switch self {
@@ -14,6 +14,9 @@ actor TerminalTabActivity {
             case .pnpm: "pnpm"
             case .npm: "npm"
             case .node: "Node.js"
+            case .dotnet: ".NET"
+            case .next: "Next.js"
+            case .vite: "Vite"
             case .claude: "Claude Code"
             case .codex: "Codex"
             }
@@ -24,6 +27,10 @@ actor TerminalTabActivity {
             case .bun: "TerminalToolBun"
             case .pnpm: "TerminalToolPnpm"
             case .node: "TerminalToolNode"
+            case .dotnet: "TerminalToolDotnet"
+            case .next: "TerminalToolNext"
+            case .vite: "TerminalToolVite"
+            case .codex: "TerminalToolCodex"
             default: nil
             }
         }
@@ -35,6 +42,9 @@ actor TerminalTabActivity {
             case "pnpm": .pnpm
             case "npm", "npx": .npm
             case "node", "nodejs": .node
+            case "dotnet": .dotnet
+            case "next", "next-server": .next
+            case "vite": .vite
             case "claude", "claude-code": .claude
             case "codex": .codex
             default: nil
@@ -42,9 +52,20 @@ actor TerminalTabActivity {
         }
     }
 
+    struct ForegroundTool: Equatable, Sendable {
+        let tool: Tool
+        var runtime: Tool?
+
+        var displayName: String? {
+            guard let name = tool.displayName else { return nil }
+            guard let runtime = runtime?.displayName else { return name }
+            return "\(name) · \(runtime)"
+        }
+    }
+
     struct Snapshot: Equatable, Sendable {
         var addresses: [String: [String]] = [:]
-        var foregroundTools: [String: Tool] = [:]
+        var foregroundTools: [String: ForegroundTool] = [:]
     }
 
     struct ProcessEntry: Sendable {
@@ -58,6 +79,7 @@ actor TerminalTabActivity {
 
     private var cached = Snapshot()
     private var lastProcessScan: ContinuousClock.Instant?
+    private var listeningPIDs: Set<Int> = []
     private var lastListenerScan: ContinuousClock.Instant?
 
     func snapshot() -> Snapshot {
@@ -71,11 +93,13 @@ actor TerminalTabActivity {
             return cached
         }
         let processes = Self.parseProcesses(listing)
-        cached.foregroundTools = Self.foregroundTools(in: processes, arguments: arguments)
         if lastListenerScan.map({ now - $0 >= .seconds(3) }) ?? true {
-            cached.addresses = listenerAddresses(in: processes)
+            (cached.addresses, listeningPIDs) = listeners(in: processes)
             lastListenerScan = now
         }
+        cached.foregroundTools = Self.foregroundTools(
+            in: processes, listeningPIDs: listeningPIDs, executablePath: executablePath, arguments: arguments
+        )
         return cached
     }
 
@@ -93,8 +117,9 @@ actor TerminalTabActivity {
     }
 
     static func foregroundTools(
-        in processes: [ProcessEntry], arguments: (Int) -> [String]
-    ) -> [String: Tool] {
+        in processes: [ProcessEntry], listeningPIDs: Set<Int> = [],
+        executablePath: (Int) -> String? = { _ in nil }, arguments: (Int) -> [String]
+    ) -> [String: ForegroundTool] {
         var jobs: [String: [ProcessEntry]] = [:]
         for process in processes where process.group > 0 && process.group == process.foregroundGroup {
             guard let tty = process.tty else { continue }
@@ -103,32 +128,65 @@ actor TerminalTabActivity {
         return jobs.compactMapValues { job in
             guard let leader = job.first(where: { $0.pid == $0.group }) else { return nil }
             let leaderTool = tool(for: leader, arguments: arguments)
-            if leaderTool == .shell || leaderTool == .codex || leaderTool == .claude { return leaderTool }
-
-            // Package managers and other wrappers can leave the actual agent in the same foreground job.
-            for member in job where member.pid != leader.pid {
-                let memberTool = tool(for: member, arguments: arguments)
-                if memberTool == .codex || memberTool == .claude { return memberTool }
+            if leaderTool == .shell || leaderTool == .codex || leaderTool == .claude {
+                return leaderTool.map { ForegroundTool(tool: $0) }
             }
-            return leaderTool
+
+            let candidates = job.compactMap { process -> (ProcessEntry, Tool)? in
+                let identity = process.pid == leader.pid ? leaderTool : tool(for: process, arguments: arguments)
+                return identity.map { (process, $0) }
+            }
+            if let agent = candidates.first(where: { $0.1 == .codex || $0.1 == .claude }) {
+                return ForegroundTool(tool: agent.1)
+            }
+
+            let frameworks = candidates.filter { $0.1 == .next || $0.1 == .vite }
+            if let (process, framework) = frameworks.first(where: { listeningPIDs.contains($0.0.pid) })
+                ?? frameworks.first(where: { $0.0.executable.hasPrefix("next-server") })
+                ?? frameworks.first {
+                let executable = executablePath(process.pid).map(basename)
+                let runtime = executable.flatMap(Tool.executable)
+                return ForegroundTool(tool: framework, runtime: runtime == .node || runtime == .bun ? runtime : nil)
+            }
+
+            guard leaderTool == .npm || leaderTool == .pnpm else {
+                return leaderTool.map { ForegroundTool(tool: $0) }
+            }
+            if candidates.contains(where: { $0.1 == .dotnet }) {
+                return ForegroundTool(tool: .dotnet)
+            }
+            if candidates.contains(where: { $0.1 == .node && listeningPIDs.contains($0.0.pid) }) {
+                return ForegroundTool(tool: .node)
+            }
+            if candidates.contains(where: { $0.1 == .bun && listeningPIDs.contains($0.0.pid) }) {
+                return ForegroundTool(tool: .bun)
+            }
+            return leaderTool.map { ForegroundTool(tool: $0) }
         }
     }
 
     private static func tool(for process: ProcessEntry, arguments: (Int) -> [String]) -> Tool? {
-        let direct = Tool.executable(basename(process.executable))
+        if process.executable.hasPrefix("next-server (") { return .next }
+        let direct = packageManagerTitle(process.executable) ?? Tool.executable(basename(process.executable))
         guard direct == .node || direct == .bun || direct == .npm || direct == .pnpm else { return direct }
 
         let argv = arguments(process.pid)
         let launchedAs = argv.first.map(basename)
-        // npm can rewrite argv[0] to its process title.
-        if argv.first?.hasPrefix("npm ") == true { return .npm }
-        if argv.first?.hasPrefix("pnpm ") == true { return .pnpm }
+        if let titleTool = argv.first.flatMap(packageManagerTitle) { return titleTool }
 
-        let script = argv.dropFirst().first
-        if let script {
-            switch basename(script) {
-            case "codex.js" where script.contains("/@openai/codex/"): return .codex
-            case "cli.js" where script.contains("/@anthropic-ai/claude-code/"): return .claude
+        if let runtimeArgument = argv.dropFirst().first {
+            let script = runtimeArgument == "run" && direct == .bun ? argv.dropFirst(2).first : runtimeArgument
+            switch script.map(basename) {
+            case "next" where script?.contains("/next/dist/bin/") == true || script?.contains("/.bin/") == true:
+                return .next
+            case "start-server.js" where script?.contains("/next/dist/server/lib/") == true:
+                return .next
+            case "vite.js" where script?.contains("/vite/bin/") == true:
+                return .vite
+            case "vite" where script?.contains("/.bin/") == true:
+                return .vite
+            case "codex.js" where script?.contains("/@openai/codex/") == true: return .codex
+            case "cli.js" where script?.contains("/@anthropic-ai/claude-code/") == true: return .claude
             case "pnpm", "pnpm.cjs", "pnpm.js": return .pnpm
             case "npm-cli.js", "npx-cli.js": return .npm
             default: break
@@ -137,9 +195,24 @@ actor TerminalTabActivity {
         return launchedAs.flatMap(Tool.executable) ?? direct
     }
 
+    // Package managers can expose their command as the process title, including in ps comm.
+    private static func packageManagerTitle(_ title: String) -> Tool? {
+        if title.hasPrefix("npm ") { return .npm }
+        if title.hasPrefix("pnpm ") { return .pnpm }
+        return nil
+    }
+
     private static func basename(_ path: String) -> String {
         let component = path.split(separator: "/").last ?? ""
         return String(component.drop(while: { $0 == "-" }))
+    }
+
+    private func executablePath(_ pid: Int) -> String? {
+        guard let processID = Int32(exactly: pid) else { return nil }
+        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let count = proc_pidpath(processID, &path, UInt32(path.count))
+        guard count > 0 else { return nil }
+        return String(decoding: path.prefix(while: { $0 != 0 }), as: UTF8.self)
     }
 
     private func arguments(_ pid: Int) -> [String] {
@@ -158,11 +231,11 @@ actor TerminalTabActivity {
         let payload = buffer[MemoryLayout<Int32>.size..<size]
         guard let executableEnd = payload.firstIndex(of: 0) else { return [] }
         let argv = payload[executableEnd...].drop(while: { $0 == 0 })
-        return argv.split(separator: 0, maxSplits: min(count, 2), omittingEmptySubsequences: false)
-            .prefix(min(count, 2)).map { String(decoding: $0, as: UTF8.self) }
+        return argv.split(separator: 0, maxSplits: min(count, 3), omittingEmptySubsequences: false)
+            .prefix(min(count, 3)).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    private func listenerAddresses(in processes: [ProcessEntry]) -> [String: [String]] {
+    private func listeners(in processes: [ProcessEntry]) -> ([String: [String]], Set<Int>) {
         let sockets = output("/usr/sbin/lsof", [
             "-nP", "-a", "-u", NSUserName(), "-iTCP", "-sTCP:LISTEN", "-Fpn"
         ]) ?? ""
@@ -179,17 +252,21 @@ actor TerminalTabActivity {
         }
 
         var addresses: [String: Set<String>] = [:]
+        var listeningPIDs: Set<Int> = []
         var tty: String?
+        var pid: Int?
         for field in sockets.split(separator: "\n") {
             if field.first == "p" {
-                tty = Int(field.dropFirst()).flatMap(terminal(for:))
+                pid = Int(field.dropFirst())
+                tty = pid.flatMap(terminal(for:))
             } else if field.first == "n", let tty {
+                if let pid { listeningPIDs.insert(pid) }
                 let endpoint = String(field.dropFirst())
                 let address = endpoint.hasPrefix("*:") ? "localhost" + endpoint.dropFirst() : endpoint
                 addresses[tty, default: []].insert(address)
             }
         }
-        return addresses.mapValues { $0.sorted() }
+        return (addresses.mapValues { $0.sorted() }, listeningPIDs)
     }
 
     private func output(_ executable: String, _ arguments: [String]) -> String? {

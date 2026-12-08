@@ -2484,36 +2484,22 @@ private struct VerticalTabLayout<Content: View>: View {
         let tool = tab.focusedTerminal.flatMap { tabActivity.foregroundTools[$0] }
         let details = [tab.title, tool?.displayName, addresses.isEmpty ? nil : addresses.joined(separator: "\n")]
             .compactMap { $0 }.joined(separator: "\n")
-        let title = HStack(spacing: 7) {
-            tabIcon(tool)
-            Text(tab.title)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .padding(.trailing, 22)
-        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-
-        return Group {
-            if tab.selected {
-                if #available(macOS 26.0, *) {
-                    Button { select(tab) } label: { title }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.capsule)
-                } else {
-                    Button { select(tab) } label: { title }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.secondary)
-                }
-            } else {
-                Button { select(tab) } label: {
-                    title
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
-                        .background(hovered ? Color.primary.opacity(0.08) : .clear, in: Capsule())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        return Button { select(tab) } label: {
+            HStack(spacing: 7) {
+                TerminalToolIcon(tool: tool?.tool)
+                Text(tab.title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
+            .padding(.leading, 12)
+            .padding(.trailing, 34)
+            .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background {
+            tabRowBackground(selected: tab.selected, hovered: hovered)
+                .allowsHitTesting(false)
         }
         .accessibilityLabel(tab.title)
         .accessibilityValue(
@@ -2562,25 +2548,17 @@ private struct VerticalTabLayout<Content: View>: View {
         }
     }
 
-    private func tabIcon(_ tool: TerminalTabActivity.Tool?) -> some View {
-        Group {
-            if tool == .shell {
-                Text(">_")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-            } else if let name = tool?.assetName, let image = NSImage(named: name) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
+    @ViewBuilder
+    private func tabRowBackground(selected: Bool, hovered: Bool) -> some View {
+        if selected {
+            if #available(macOS 26.0, *) {
+                Color.clear.glassEffect(.regular, in: Capsule())
             } else {
-                Image(systemName: "terminal")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Capsule().fill(.primary.opacity(0.14))
             }
+        } else if hovered {
+            Capsule().fill(.primary.opacity(0.08))
         }
-        .frame(width: 14, height: 14)
-        .accessibilityHidden(true)
     }
 
     @discardableResult
