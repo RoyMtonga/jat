@@ -343,6 +343,25 @@
                                     <action selector="switchSidebarView:" target="-1" id="Sid-Vw-002"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Pane Style" id="Pane-Style-Menu">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <menu key="submenu" title="Pane Style" id="Pane-Style-Submenu">
+                                    <items>
+                                        <menuItem title="Rounded" id="Pane-Style-Rounded">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="setRoundedPaneStyle:" target="-1" id="Pane-Style-Rounded-Action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Compact" id="Pane-Style-Compact">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="setCompactPaneStyle:" target="-1" id="Pane-Style-Compact-Action"/>
+                                            </connections>
+                                        </menuItem>
+                                    </items>
+                                </menu>
+                            </menuItem>
                             <menuItem title="Change Tab Title..." id="iac-lh-Cl7">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
@@ -411,6 +430,30 @@
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
                                     <action selector="splitZoom:" target="-1" id="g0e-Ls-D7L"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Float Pane" id="FloatingPane-0">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="floatFocusedPane:" target="-1" id="FloatingPane-Action-0"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Dock Pane" id="FloatingPane-1">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="dockFocusedPane:" target="-1" id="FloatingPane-Action-1"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Minimize Pane" id="FloatingPane-2">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="minimizeFocusedPane:" target="-1" id="FloatingPane-Action-2"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Restore Floating Pane" id="FloatingPane-3">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="restoreMinimizedPane:" target="-1" id="FloatingPane-Action-3"/>
                                 </connections>
                             </menuItem>
                             <menuItem title="Select Previous Split" id="Lic-px-1wg">

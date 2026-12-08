@@ -46,6 +46,9 @@ class BaseTerminalController: NSWindowController,
     }
 
     /// The tree of splits within this terminal window.
+    @Published private(set) var floatingPanes: [UUID: TerminalFloatingPane] = [:]
+    private var paneFocusHistory: [UUID] = []
+
     @Published var surfaceTree: SplitTree<Ghostty.SurfaceView> = .init() {
         didSet {
             Self.updateSurfaceControllers(self, from: oldValue, to: surfaceTree)
@@ -338,6 +341,15 @@ class BaseTerminalController: NSWindowController,
             cancelPendingClipboardConfirmation(for: surfaceView)
         }
 
+        let liveIDs = Set(to.map(\.id))
+        var liveFloatingPanes = floatingPanes.filter { liveIDs.contains($0.key) }
+        if liveFloatingPanes.count == liveIDs.count,
+           let pane = to.first(where: { liveFloatingPanes[$0.id]?.minimized == false }) ?? to.first(where: { _ in true }) {
+            liveFloatingPanes.removeValue(forKey: pane.id)
+        }
+        if liveFloatingPanes != floatingPanes { floatingPanes = liveFloatingPanes }
+        paneFocusHistory.removeAll { !liveIDs.contains($0) }
+
         // If our surface tree becomes empty then we have no focused surface.
         if to.isEmpty {
             focusedSurface = nil
@@ -473,25 +485,24 @@ class BaseTerminalController: NSWindowController,
         // This node must be part of our tree
         guard surfaceTree.contains(node) else { return }
 
-        // If the child process is not alive, then we exit immediately
+        let onLayoutChange = paneLayoutChange
+        let remove = { [weak self] in
+            guard let self, self.surfaceTree.contains(node) else { return }
+            self.removeSurfaceNode(node)
+            onLayoutChange?()
+        }
+
+        // If the child process is not alive then we exit immediately.
         guard withConfirmation else {
-            removeSurfaceNode(node)
+            remove()
             return
         }
 
-        // Confirm close. We use an NSAlert instead of a SwiftUI confirmationDialog
-        // due to SwiftUI bugs (see Ghostty #560). To repeat from #560, the bug is that
-        // confirmationDialog allows the user to Cmd-W close the alert, but when doing
-        // so SwiftUI does not update any of the bindings to note that window is no longer
-        // being shown, and provides no callback to detect this.
         confirmClose(
             messageText: "Close Terminal?",
-            informativeText: "The terminal still has a running process. If you close the terminal the process will be killed."
-        ) { [weak self] in
-            if let self {
-                self.removeSurfaceNode(node)
-            }
-        }
+            informativeText: "The terminal still has a running process. If you close the terminal the process will be killed.",
+            completion: remove
+        )
     }
 
     // MARK: Split Tree Management
@@ -510,6 +521,16 @@ class BaseTerminalController: NSWindowController,
         }
     }
 
+    private func visibleFocusTargetAfterClosing(
+        _ node: SplitTree<Ghostty.SurfaceView>.Node
+    ) -> Ghostty.SurfaceView? {
+        if let next = findNextFocusTargetAfterClosing(node: node), floatingPanes[next.id]?.minimized != true {
+            return next
+        }
+        let remaining = surfaceTree.filter { candidate in !node.contains { $0 === candidate } }
+        return remaining.first { floatingPanes[$0.id]?.minimized != true } ?? remaining.first
+    }
+
     /// Remove a node from the surface tree and move focus appropriately.
     ///
     /// This also updates the undo manager to support restoring this node.
@@ -520,7 +541,7 @@ class BaseTerminalController: NSWindowController,
         let nextFocus: Ghostty.SurfaceView? = if node.contains(
             where: { $0 == focusedSurface }
         ) {
-            findNextFocusTargetAfterClosing(node: node)
+            visibleFocusTargetAfterClosing(node)
         } else {
             nil
         }
@@ -684,7 +705,9 @@ class BaseTerminalController: NSWindowController,
         default: return
         }
 
-        newSplit(at: oldView, direction: splitDirection, baseConfig: config)
+        if newSplit(at: oldView, direction: splitDirection, baseConfig: config) != nil {
+            paneLayoutChange?()
+        }
     }
 
     @objc private func ghosttyDidEqualizeSplits(_ notification: Notification) {
@@ -706,16 +729,18 @@ class BaseTerminalController: NSWindowController,
         guard let directionAny = notification.userInfo?[Ghostty.Notification.SplitDirectionKey] else { return }
         guard let direction = directionAny as? Ghostty.SplitFocusDirection else { return }
 
-        // Find the node for the target surface
-        guard let targetNode = surfaceTree.root?.node(view: target) else { return }
-
-        // Find the next surface to focus
-        guard let nextSurface = surfaceTree.focusTarget(for: direction.toSplitTreeFocusDirection(), from: targetNode) else {
-            return
+        var navigableTree = surfaceTree
+        for pane in surfaceTree where floatingPanes[pane.id]?.minimized == true {
+            if let node = navigableTree.root?.node(view: pane) {
+                navigableTree = navigableTree.removing(node)
+            }
         }
+        guard let targetNode = navigableTree.root?.node(view: target),
+              let nextSurface = navigableTree.focusTarget(for: direction.toSplitTreeFocusDirection(), from: targetNode)
+        else { return }
 
         if surfaceTree.zoomed != nil {
-            if derivedConfig.splitPreserveZoom.contains(.navigation) {
+            if derivedConfig.splitPreserveZoom.contains(.navigation), floatingPanes[nextSurface.id] == nil {
                 surfaceTree = SplitTree(
                     root: surfaceTree.root,
                     zoomed: surfaceTree.root?.node(view: nextSurface))
@@ -735,6 +760,8 @@ class BaseTerminalController: NSWindowController,
         guard let target = notification.object as? Ghostty.SurfaceView else { return }
         guard let targetNode = surfaceTree.root?.node(view: target) else { return }
 
+        guard floatingPanes[target.id] == nil, surfaceTree.filter { floatingPanes[$0.id] == nil }.count > 1 else { return }
+
         // Toggle the zoomed state
         if surfaceTree.zoomed == targetNode {
             // Already zoomed, unzoom it
@@ -746,6 +773,8 @@ class BaseTerminalController: NSWindowController,
             // Not zoomed or different node zoomed, zoom this node
             surfaceTree = SplitTree(root: surfaceTree.root, zoomed: targetNode)
         }
+
+        paneLayoutChange?()
 
         // Move focus to our window. Importantly this ensures that if we click the
         // reset zoom button in a tab bar of an unfocused tab that we become focused.
@@ -875,6 +904,14 @@ class BaseTerminalController: NSWindowController,
     // MARK: TerminalViewDelegate
 
     func focusedSurfaceDidChange(to: Ghostty.SurfaceView?) {
+        if let to {
+            paneFocusHistory.removeAll { $0 == to.id }
+            paneFocusHistory.append(to.id)
+            if let pane = floatingPanes[to.id], !pane.minimized,
+               floatingPanes.values.contains(where: { !$0.minimized && $0.order > pane.order }) {
+                floatingPanes[to.id]?.order = nextFloatingOrder
+            }
+        }
         let lastFocusedSurface = focusedSurface
         focusedSurface = to
 
@@ -946,12 +983,141 @@ class BaseTerminalController: NSWindowController,
         self.window?.contentResizeIncrements = to
     }
 
+    // The core posts its split, zoom, and close notifications synchronously.
+    private var paneLayoutChange: (() -> Void)?
+    private var paneWorkspaceGeometry: TerminalSplitOperation.WorkspaceGeometry?
+
     func performSplitAction(_ action: TerminalSplitOperation) {
         switch action {
         case .resize(let resize):
             splitDidResize(node: resize.node, to: resize.ratio)
         case .drop(let drop):
             splitDidDrop(source: drop.payload, destination: drop.destination, zone: drop.zone)
+        case .pane(let pane):
+            performPaneAction(pane)
+        case .moveFloating(let surface, let frame):
+            floatingPanes[surface.id]?.frame = frame
+        case .dockFloating(let drop):
+            dockFloatingPane(drop.payload, destination: drop.destination, zone: drop.zone)
+        case .focusFloating(let surface):
+            guard let pane = floatingPanes[surface.id], !pane.minimized else { return }
+            if floatingPanes.values.contains(where: { !$0.minimized && $0.order > pane.order }) {
+                floatingPanes[surface.id]?.order = nextFloatingOrder
+            }
+            focusSurface(surface)
+        case .workspaceGeometry(let geometry):
+            paneWorkspaceGeometry = geometry
+        }
+    }
+
+    func canFloatPane(_ surface: Ghostty.SurfaceView) -> Bool {
+        surfaceTree.contains(surface) && floatingPanes[surface.id] == nil
+            && surfaceTree.filter { floatingPanes[$0.id] == nil }.count > 1
+    }
+
+    private var nextFloatingOrder: Int {
+        (floatingPanes.values.map(\.order).max() ?? 0) + 1
+    }
+
+    private var unzoomedSurfaceTree: SplitTree<Ghostty.SurfaceView> {
+        .init(root: surfaceTree.root, zoomed: nil)
+    }
+
+    private func updateFloatingLayout(
+        _ panes: [UUID: TerminalFloatingPane],
+        tree: SplitTree<Ghostty.SurfaceView>,
+        focus: Ghostty.SurfaceView?,
+        undoAction: String
+    ) {
+        let previousPanes = floatingPanes
+        let previousTree = surfaceTree
+        let previousFocus = focusedSurface
+        if surfaceTree.root != tree.root || surfaceTree.zoomed != tree.zoomed {
+            surfaceTree = tree
+        }
+        floatingPanes = panes
+        syncSurfaceTreeOcclusionState()
+        if let focus { focusSurface(focus) }
+
+        undoManager?.setActionName(undoAction)
+        undoManager?.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
+            target.updateFloatingLayout(previousPanes, tree: previousTree, focus: previousFocus, undoAction: undoAction)
+        }
+    }
+
+    private func dockFloatingPane(
+        _ surface: Ghostty.SurfaceView,
+        destination: Ghostty.SurfaceView? = nil,
+        zone: TerminalSplitDropZone? = nil
+    ) {
+        guard floatingPanes[surface.id] != nil, let source = surfaceTree.root?.node(view: surface) else { return }
+        var tree = unzoomedSurfaceTree
+        if let destination, let zone {
+            guard surface !== destination, floatingPanes[destination.id] == nil else { return }
+            do {
+                tree = try tree.removing(source).inserting(view: surface, at: destination, direction: zone.direction)
+            } catch {
+                Ghostty.logger.warning("Unable to dock pane: \(error, privacy: .public)")
+                return
+            }
+        }
+        var panes = floatingPanes
+        panes.removeValue(forKey: surface.id)
+        updateFloatingLayout(panes, tree: tree, focus: surface, undoAction: "Dock Pane")
+        paneLayoutChange?()
+    }
+
+    private func setPaneMinimized(_ surface: Ghostty.SurfaceView, _ minimized: Bool) {
+        guard var pane = floatingPanes[surface.id], pane.minimized != minimized else { return }
+        pane.minimized = minimized
+        var focus: Ghostty.SurfaceView? = surface
+        if minimized {
+            focus = nil
+            if focusedSurface === surface {
+                let visible = surfaceTree.filter { $0 !== surface && floatingPanes[$0.id]?.minimized != true }
+                focus = paneFocusHistory.reversed().compactMap { id in visible.first { $0.id == id } }.first
+                    ?? visible.first { floatingPanes[$0.id] == nil }
+            }
+        } else {
+            pane.order = nextFloatingOrder
+        }
+        var panes = floatingPanes
+        panes[surface.id] = pane
+        updateFloatingLayout(panes, tree: unzoomedSurfaceTree, focus: focus, undoAction: minimized ? "Minimize Pane" : "Restore Pane")
+        paneLayoutChange?()
+    }
+
+    private func performPaneAction(_ pane: TerminalSplitOperation.Pane) {
+        guard surfaceTree.contains(pane.surfaceView), let surface = pane.surfaceView.surface else { return }
+        let previous = paneLayoutChange
+        paneLayoutChange = pane.onLayoutChange
+        defer { paneLayoutChange = previous }
+
+        switch pane.command {
+        case .splitRight:
+            ghostty.split(surface: surface, direction: GHOSTTY_SPLIT_DIRECTION_RIGHT)
+        case .splitBelow:
+            ghostty.split(surface: surface, direction: GHOSTTY_SPLIT_DIRECTION_DOWN)
+        case .toggleZoom:
+            ghostty.splitToggleZoom(surface: surface)
+        case .close:
+            ghostty.requestClose(surface: surface)
+        case .float:
+            guard canFloatPane(pane.surfaceView) else { return }
+            var panes = floatingPanes
+            let frame = pane.frame ?? paneWorkspaceGeometry.flatMap { geometry in
+                guard geometry.size.width > 0, geometry.size.height > 0 else { return nil }
+                return TerminalFloatingPane.initialFrame(from: geometry.dockedBounds[pane.surfaceView.id], in: geometry.size)
+            }
+            panes[pane.surfaceView.id] = .init(frame: frame, order: nextFloatingOrder)
+            updateFloatingLayout(panes, tree: unzoomedSurfaceTree, focus: pane.surfaceView, undoAction: "Float Pane")
+            paneLayoutChange?()
+        case .dock:
+            dockFloatingPane(pane.surfaceView)
+        case .minimize:
+            setPaneMinimized(pane.surfaceView, true)
+        case .restore:
+            setPaneMinimized(pane.surfaceView, false)
         }
     }
 
@@ -969,13 +1135,7 @@ class BaseTerminalController: NSWindowController,
         destination: Ghostty.SurfaceView,
         zone: TerminalSplitDropZone
     ) {
-        // Map drop zone to split direction
-        let direction: SplitTree<Ghostty.SurfaceView>.NewDirection = switch zone {
-        case .top: .up
-        case .bottom: .down
-        case .left: .left
-        case .right: .right
-        }
+        let direction = zone.direction
 
         // Check if source is in our tree
         if let sourceNode = surfaceTree.root?.node(view: source) {
@@ -1283,8 +1443,9 @@ class BaseTerminalController: NSWindowController,
     }
 
     private func syncSurfaceTreeOcclusionState() {
-        let visible = self.window?.occlusionState.contains(.visible) ?? false
+        let windowVisible = self.window?.occlusionState.contains(.visible) ?? false
         for view in surfaceTree {
+            let visible = windowVisible && floatingPanes[view.id]?.minimized != true
             if let surface = view.surface, view.isWindowVisible != visible {
                 ghostty_surface_set_occlusion(surface, visible)
                 view.isWindowVisible = visible

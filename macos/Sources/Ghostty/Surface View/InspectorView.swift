@@ -11,6 +11,7 @@ extension Ghostty {
         /// Same as SurfaceWrapper, see the doc comments there.
         @ObservedObject var surfaceView: SurfaceView
         var isSplit: Bool = false
+        var showsGrabHandle = true
 
         // Maintain whether our view has focus or not
         @FocusState private var inspectorFocus: Bool
@@ -24,10 +25,14 @@ extension Ghostty {
 
             ZStack {
                 if !surfaceView.inspectorVisible {
-                    SurfaceWrapper(surfaceView: surfaceView, isSplit: isSplit)
+                    SurfaceWrapper(
+                        surfaceView: surfaceView, isSplit: isSplit, showsGrabHandle: showsGrabHandle
+                    )
                 } else {
                     SplitView(.vertical, $split, dividerColor: ghostty.config.splitDividerColor, left: {
-                        SurfaceWrapper(surfaceView: surfaceView, isSplit: isSplit)
+                        SurfaceWrapper(
+                            surfaceView: surfaceView, isSplit: isSplit, showsGrabHandle: showsGrabHandle
+                        )
                     }, right: {
                         InspectorViewRepresentable(surfaceView: surfaceView)
                             .focused($inspectorFocus)

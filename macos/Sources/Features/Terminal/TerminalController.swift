@@ -1127,7 +1127,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // Initialize our content view to the SwiftUI root
         let container = TerminalViewContainer {
             VerticalTabLayout(controller: self) {
-                TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
+                TerminalView(ghostty: ghostty, viewModel: self, delegate: self, showsPaneChrome: true)
             }
         }
 
@@ -2596,8 +2596,49 @@ private struct VerticalTabLayout<Content: View>: View {
 // MARK: NSMenuItemValidation
 
 extension TerminalController {
+    @IBAction func setRoundedPaneStyle(_ sender: Any?) {
+        UserDefaults.ghostty.set(TerminalPaneStyle.rounded.rawValue, forKey: TerminalPaneStyle.preferenceKey)
+    }
+
+    @IBAction func setCompactPaneStyle(_ sender: Any?) {
+        UserDefaults.ghostty.set(TerminalPaneStyle.compact.rawValue, forKey: TerminalPaneStyle.preferenceKey)
+    }
+
+    @IBAction func floatFocusedPane(_ sender: Any?) { performFloatingMenuCommand(.float) }
+    @IBAction func dockFocusedPane(_ sender: Any?) { performFloatingMenuCommand(.dock) }
+    @IBAction func minimizeFocusedPane(_ sender: Any?) { performFloatingMenuCommand(.minimize) }
+    @IBAction func restoreMinimizedPane(_ sender: Any?) {
+        guard let surface = lastMinimizedPane else { return }
+        performSplitAction(.pane(.init(surfaceView: surface, command: .restore, onLayoutChange: nil)))
+    }
+
+    private var lastMinimizedPane: Ghostty.SurfaceView? {
+        surfaceTree.filter { floatingPanes[$0.id]?.minimized == true }.max {
+            (floatingPanes[$0.id]?.order ?? 0) < (floatingPanes[$1.id]?.order ?? 0)
+        }
+    }
+
+    private func performFloatingMenuCommand(_ command: TerminalPaneCommand) {
+        guard let surface = focusedSurface else { return }
+        performSplitAction(.pane(.init(surfaceView: surface, command: command, onLayoutChange: nil)))
+    }
+
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(floatFocusedPane):
+            return focusedSurface.map(canFloatPane) ?? false
+
+        case #selector(dockFocusedPane), #selector(minimizeFocusedPane):
+            return focusedSurface.flatMap { floatingPanes[$0.id]?.minimized } == false
+
+        case #selector(restoreMinimizedPane):
+            return lastMinimizedPane != nil
+
+        case #selector(setRoundedPaneStyle), #selector(setCompactPaneStyle):
+            let style: TerminalPaneStyle = item.action == #selector(setRoundedPaneStyle) ? .rounded : .compact
+            item.state = TerminalPaneStyle.current == style ? .on : .off
+            return window != nil
+
         case #selector(toggleVerticalTabs):
             item.state = VerticalTabPreferences.isVisible ? .on : .off
             return window != nil

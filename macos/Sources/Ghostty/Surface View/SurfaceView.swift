@@ -12,6 +12,7 @@ extension Ghostty {
         // True if this surface is part of a split view. This is important to know so
         // we know whether to dim the surface out of focus.
         var isSplit: Bool = false
+        var showsGrabHandle = true
 
         // Maintain whether our view has focus or not
         @FocusState private var surfaceFocus: Bool
@@ -163,10 +164,12 @@ extension Ghostty {
 
                 // Grab handle for dragging the window. We want this to appear at the very
                 // top Z-index os it isn't faded by the unfocused overlay.
-                SurfaceGrabHandle(
-                    surfaceView: surfaceView,
-                    dragHandle: ghostty.config.dragHandle,
-                )
+                if showsGrabHandle {
+                    SurfaceGrabHandle(
+                        surfaceView: surfaceView,
+                        dragHandle: ghostty.config.dragHandle,
+                    )
+                }
             }
         }
     }

@@ -7,6 +7,23 @@ import SwiftUI
 enum TerminalSplitOperation {
     case resize(Resize)
     case drop(Drop)
+    case pane(Pane)
+    case moveFloating(Ghostty.SurfaceView, CGRect)
+    case dockFloating(Drop)
+    case focusFloating(Ghostty.SurfaceView)
+    case workspaceGeometry(WorkspaceGeometry)
+
+    struct WorkspaceGeometry: Equatable {
+        let size: CGSize
+        let dockedBounds: [UUID: CGRect]
+    }
+
+    struct Pane {
+        let surfaceView: Ghostty.SurfaceView
+        let command: TerminalPaneCommand
+        let onLayoutChange: (() -> Void)?
+        var frame: CGRect?
+    }
 
     struct Resize {
         let node: SplitTree<Ghostty.SurfaceView>.Node
@@ -25,38 +42,223 @@ enum TerminalSplitOperation {
     }
 }
 
+private struct TerminalPanePresentation {
+    let style: TerminalPaneStyle
+    let isZoomed: Bool
+    let opacity: Double
+
+    var isRounded: Bool { style == .rounded }
+}
+
 struct TerminalSplitTreeView: View {
+    private typealias Layout = TerminalDockedPaneLayout<Ghostty.SurfaceView>
+
+    private struct PanelDrag {
+        let id: UUID
+        let frame: CGRect
+        var destination: DockDestination?
+    }
+
+    private struct DockDestination {
+        let surface: Ghostty.SurfaceView
+        let zone: TerminalSplitDropZone
+        let frame: CGRect
+    }
+
     let tree: SplitTree<Ghostty.SurfaceView>
+    let floatingPanes: [UUID: TerminalFloatingPane]
+    let showsPaneChrome: Bool
     let action: (TerminalSplitOperation) -> Void
 
+    @AppStorage(TerminalPaneStyle.preferenceKey, store: UserDefaults.ghostty)
+    private var style: TerminalPaneStyle = .rounded
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var chromeOpacity = 1.0
+    @State private var chromeRevision = 0
+    @State private var drag: PanelDrag?
+
     var body: some View {
-        if let node = tree.zoomed ?? tree.root {
-            TerminalSplitSubtreeView(
-                node: node,
-                isRoot: node == tree.root,
-                action: action)
-            // This is necessary because we can't rely on SwiftUI's implicit
-            // structural identity to detect changes to this view. Due to
-            // the tree structure of splits it could result in bad behaviors.
-            // See: https://github.com/ghostty-org/ghostty/issues/7546
-            .id(node.structuralIdentity)
+        VStack(spacing: 0) {
+            GeometryReader { area in
+                dockedLayout(in: area.size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlayPreferenceValue(TerminalDockedPaneBounds.self) { anchors in
+                        GeometryReader { overlay in
+                            let bounds = anchors.mapValues { overlay[$0] }
+                            let geometry = TerminalSplitOperation.WorkspaceGeometry(size: overlay.size, dockedBounds: bounds)
+                            ZStack(alignment: .topLeading) {
+                                if let destination = drag?.destination {
+                                    GeometryReader { preview in
+                                        destination.zone.overlay(in: preview)
+                                    }
+                                    .frame(width: destination.frame.width, height: destination.frame.height)
+                                    .offset(x: destination.frame.minX, y: destination.frame.minY)
+                                    .allowsHitTesting(false)
+                                }
+                                ForEach(visiblePanels, id: \.id) { surface in
+                                    floatingPanel(surface, in: overlay.size, dockedBounds: bounds)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .allowsHitTesting(!visiblePanels.isEmpty)
+                            .onAppear { action(.workspaceGeometry(geometry)) }
+                            .onChange(of: geometry) { action(.workspaceGeometry($0)) }
+                        }
+                    }
+            }
+            .coordinateSpace(name: TerminalPaneCoordinates.workspace)
+
+            if !minimizedPanels.isEmpty {
+                TerminalMinimizedPaneBar(surfaces: minimizedPanels) { surface in
+                    perform(.pane(.init(surfaceView: surface, command: .restore, onLayoutChange: nil)))
+                }
+            }
         }
+        .task(id: chromeRevision) {
+            guard chromeOpacity < 1 else { return }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard !Task.isCancelled else { return }
+            chromeOpacity = 1
+        }
+        .onChange(of: reduceMotion) { reduced in
+            if reduced { chromeOpacity = 1 }
+        }
+    }
+
+    private var visiblePanels: [Ghostty.SurfaceView] {
+        tree.filter { floatingPanes[$0.id]?.minimized == false }
+    }
+
+    private var minimizedPanels: [Ghostty.SurfaceView] {
+        tree.filter { floatingPanes[$0.id]?.minimized == true }
+    }
+
+    @ViewBuilder
+    private func dockedLayout(in size: CGSize) -> some View {
+        if let node = tree.zoomed ?? tree.root,
+           let layout = Layout(node, excluding: Set(floatingPanes.keys)) {
+            let dockedCount = tree.filter { floatingPanes[$0.id] == nil }.count
+            let presentation = showsPaneChrome && tree.isSplit
+                ? TerminalPanePresentation(style: style, isZoomed: tree.zoomed != nil, opacity: chromeOpacity)
+                : nil
+            TerminalSplitSubtreeView(
+                layout: layout,
+                isRoot: !tree.isSplit,
+                canFloat: dockedCount > 1,
+                presentation: presentation
+            ) { operation in
+                if case .pane(var pane) = operation, pane.command == .float {
+                    pane.frame = TerminalFloatingPane.initialFrame(from: pane.frame, in: size)
+                    perform(.pane(pane))
+                } else {
+                    perform(operation)
+                }
+            }
+            // Retain the split tree's established structural identity for surface hosting.
+            .id(node.structuralIdentity)
+            .padding(presentation?.isRounded == true ? 4 : 0)
+        }
+    }
+
+    @ViewBuilder
+    private func floatingPanel(
+        _ surface: Ghostty.SurfaceView, in size: CGSize, dockedBounds: [UUID: CGRect]
+    ) -> some View {
+        if let entry = floatingPanes[surface.id] {
+            let stored = entry.frame ?? TerminalFloatingPane.initialFrame(from: nil, in: size)
+            let original = TerminalFloatingPane.clamped(stored, in: size)
+            let frame = drag?.id == surface.id ? (drag?.frame ?? original) : original
+            TerminalFloatingPanel(surface: surface, width: frame.width, opacity: chromeOpacity) { command in
+                perform(.pane(.init(surfaceView: surface, command: command, onLayoutChange: nil)))
+            } focus: {
+                action(.focusFloating(surface))
+            } move: { gesture, finished in
+                let moved = TerminalFloatingPane.clamped(
+                    original.offsetBy(dx: gesture.translation.width, dy: gesture.translation.height), in: size
+                )
+                let destination = dockDestination(at: gesture.location, bounds: dockedBounds)
+                if finished {
+                    drag = nil
+                    if let destination {
+                        action(.dockFloating(.init(payload: surface, destination: destination.surface, zone: destination.zone)))
+                        fadeAfterPointerAction()
+                    } else {
+                        action(.moveFloating(surface, moved))
+                        action(.focusFloating(surface))
+                    }
+                } else {
+                    drag = .init(id: surface.id, frame: moved, destination: destination)
+                }
+            } resize: { gesture, finished in
+                let limits = CGSize(width: max(0, size.width - original.minX), height: max(0, size.height - original.minY))
+                let resized = TerminalFloatingPane.clamped(CGRect(
+                    x: 0, y: 0, width: original.width + gesture.translation.width,
+                    height: original.height + gesture.translation.height
+                ), in: limits).offsetBy(dx: original.minX, dy: original.minY)
+                if finished {
+                    drag = nil
+                    action(.moveFloating(surface, resized))
+                } else {
+                    drag = .init(id: surface.id, frame: resized)
+                }
+            }
+            .frame(width: frame.width, height: frame.height)
+            .position(x: frame.midX, y: frame.midY)
+            .zIndex(drag?.id == surface.id ? Double(Int.max) : Double(entry.order))
+        }
+    }
+
+    private func dockDestination(at point: CGPoint, bounds: [UUID: CGRect]) -> DockDestination? {
+        for surface in tree where floatingPanes[surface.id] == nil {
+            guard let frame = bounds[surface.id], frame.contains(point) else { continue }
+            let distance = min(point.x - frame.minX, frame.maxX - point.x,
+                               point.y - frame.minY, frame.maxY - point.y)
+            guard distance <= 24 else { return nil }
+            let local = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+            return .init(surface: surface, zone: .calculate(at: local, in: frame.size), frame: frame)
+        }
+        return nil
+    }
+
+    private func fadeAfterPointerAction() {
+        guard !reduceMotion else { return }
+        chromeOpacity = 0.82
+        chromeRevision += 1
+    }
+
+    private func perform(_ operation: TerminalSplitOperation) {
+        guard case .pane(var pane) = operation else {
+            action(operation)
+            return
+        }
+        switch NSApp.currentEvent?.type {
+        case .leftMouseDown, .leftMouseUp:
+            pane = .init(surfaceView: pane.surfaceView, command: pane.command,
+                         onLayoutChange: fadeAfterPointerAction, frame: pane.frame)
+        default:
+            break
+        }
+        action(.pane(pane))
     }
 }
 
 private struct TerminalSplitSubtreeView: View {
     @EnvironmentObject var ghostty: Ghostty.App
 
-    let node: SplitTree<Ghostty.SurfaceView>.Node
+    let layout: TerminalDockedPaneLayout<Ghostty.SurfaceView>
     var isRoot: Bool = false
+    let canFloat: Bool
+    let presentation: TerminalPanePresentation?
     let action: (TerminalSplitOperation) -> Void
 
     var body: some View {
-        switch node {
+        switch layout {
         case .leaf(let leafView):
-            TerminalSplitLeaf(surfaceView: leafView, isSplit: !isRoot, action: action)
+            TerminalSplitLeaf(
+                surfaceView: leafView, isSplit: !isRoot, canFloat: canFloat, presentation: presentation, action: action
+            )
 
-        case .split(let split):
+        case .split(let split, let left, let right):
             let splitViewDirection: SplitViewDirection = switch split.direction {
             case .horizontal: .horizontal
             case .vertical: .vertical
@@ -67,18 +269,18 @@ private struct TerminalSplitSubtreeView: View {
                 .init(get: {
                     CGFloat(split.ratio)
                 }, set: {
-                    action(.resize(.init(node: node, ratio: $0)))
+                    action(.resize(.init(node: .split(split), ratio: $0)))
                 }),
-                dividerColor: ghostty.config.splitDividerColor,
+                dividerColor: presentation?.isRounded == true ? .clear : ghostty.config.splitDividerColor,
                 resizeIncrements: .init(width: 1, height: 1),
                 left: {
-                    TerminalSplitSubtreeView(node: split.left, action: action)
+                    TerminalSplitSubtreeView(layout: left, canFloat: canFloat, presentation: presentation, action: action)
                 },
                 right: {
-                    TerminalSplitSubtreeView(node: split.right, action: action)
+                    TerminalSplitSubtreeView(layout: right, canFloat: canFloat, presentation: presentation, action: action)
                 },
                 onEqualize: {
-                    guard let surface = node.leftmostLeaf().surface else { return }
+                    guard let surface = left.firstSurface.surface else { return }
                     ghostty.splitEqualize(surface: surface)
                 }
             )
@@ -87,47 +289,93 @@ private struct TerminalSplitSubtreeView: View {
 }
 
 private struct TerminalSplitLeaf: View {
+    @Environment(\.ghosttyLastFocusedSurface) private var lastFocusedSurface
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let surfaceView: Ghostty.SurfaceView
     let isSplit: Bool
+    let canFloat: Bool
+    let presentation: TerminalPanePresentation?
     let action: (TerminalSplitOperation) -> Void
 
     @State private var dropState: DropState = .idle
     @State private var isSelfDragging: Bool = false
 
+    private var isActive: Bool {
+        lastFocusedSurface?.value === surfaceView
+    }
+
+    private func pane(size: CGSize, frame: CGRect) -> some View {
+        let showsHeader = presentation != nil && size.height >= 44
+        return VStack(spacing: 0) {
+            if showsHeader, let presentation {
+                TerminalPaneHeader(
+                    surfaceView: surfaceView, width: size.width, isActive: isActive, isZoomed: presentation.isZoomed,
+                    commands: canFloat ? [.splitRight, .splitBelow, .toggleZoom, .float, .close] : [.splitRight, .splitBelow, .close]
+                ) { command in
+                    action(.pane(.init(surfaceView: surfaceView, command: command, onLayoutChange: nil, frame: frame)))
+                }
+                .modifier(TerminalPaneChromeFade(opacity: presentation.opacity, reduceMotion: reduceMotion))
+            }
+            Ghostty.InspectableSurface(
+                surfaceView: surfaceView, isSplit: isSplit, showsGrabHandle: !showsHeader
+            )
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            Ghostty.InspectableSurface(
-                surfaceView: surfaceView,
-                isSplit: isSplit)
-            .background {
-                // If we're dragging ourself, we hide the entire drop zone. This makes
-                // it so that a released drop animates back to its source properly
-                // so it is a proper invalid drop zone.
-                if !isSelfDragging {
-                    Color.clear
-                        .onDrop(of: [.ghosttySurfaceId], delegate: SplitDropDelegate(
-                            dropState: $dropState,
-                            viewSize: geometry.size,
-                            destinationSurface: surfaceView,
-                            action: action
-                        ))
-                }
-            }
-            .overlay {
-                if !isSelfDragging, case .dropping(let zone) = dropState {
-                    zone.overlay(in: geometry)
+            let cornerRadius: CGFloat = presentation?.isRounded == true ? 10 : 0
+            let shape = RoundedRectangle(cornerRadius: cornerRadius)
+            let inset: CGFloat = presentation?.isRounded == true ? 4 : 0
+            let contentSize = CGSize(
+                width: max(0, geometry.size.width - inset * 2),
+                height: max(0, geometry.size.height - inset * 2)
+            )
+            pane(size: contentSize, frame: geometry.frame(in: .named(TerminalPaneCoordinates.workspace)))
+                .clipShape(shape)
+                .overlay {
+                    if let presentation, presentation.isRounded {
+                        shape.strokeBorder(
+                            Color.primary.opacity(0.12),
+                            lineWidth: 1
+                        )
+                        .modifier(TerminalPaneChromeFade(opacity: presentation.opacity, reduceMotion: reduceMotion))
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
                 }
-            }
-            .onPreferenceChange(Ghostty.DraggingSurfaceKey.self) { value in
-                isSelfDragging = value == surfaceView.id
-                if isSelfDragging {
-                    dropState = .idle
+                .padding(inset)
+                .background {
+                    // If we're dragging ourself, we hide the entire drop zone. This makes
+                    // it so that a released drop animates back to its source properly
+                    // so it is a proper invalid drop zone.
+                    if !isSelfDragging {
+                        Color.clear
+                            .onDrop(of: [.ghosttySurfaceId], delegate: SplitDropDelegate(
+                                dropState: $dropState,
+                                viewSize: geometry.size,
+                                destinationSurface: surfaceView,
+                                action: action
+                            ))
+                    }
                 }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Terminal pane")
+                .overlay {
+                    if !isSelfDragging, case .dropping(let zone) = dropState {
+                        zone.overlay(in: geometry)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onPreferenceChange(Ghostty.DraggingSurfaceKey.self) { value in
+                    isSelfDragging = value == surfaceView.id
+                    if isSelfDragging {
+                        dropState = .idle
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Terminal pane")
         }
+        .anchorPreference(key: TerminalDockedPaneBounds.self, value: .bounds) { [surfaceView.id: $0] }
     }
 
     private enum DropState: Equatable {
@@ -191,11 +439,31 @@ private struct TerminalSplitLeaf: View {
     }
 }
 
+struct TerminalPaneChromeFade: ViewModifier {
+    let opacity: Double
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(reduceMotion ? 1 : opacity)
+            .animation(!reduceMotion && opacity == 1 ? .easeOut(duration: 0.16) : nil, value: opacity)
+    }
+}
+
 enum TerminalSplitDropZone: String, Equatable {
     case top
     case bottom
     case left
     case right
+
+    var direction: SplitTree<Ghostty.SurfaceView>.NewDirection {
+        switch self {
+        case .top: .up
+        case .bottom: .down
+        case .left: .left
+        case .right: .right
+        }
+    }
 
     /// Determines which drop zone the cursor is in based on proximity to edges.
     ///
