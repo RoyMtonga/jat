@@ -2154,6 +2154,8 @@ private struct VerticalTabLayout<Content: View>: View {
     @State private var hoveredTab: Tab.ID?
     @State private var nativeFullscreen = false
     @StateObject private var git = TerminalGitWorkspace()
+    @State private var publishingRoot: String?
+    @State private var confirmingPublish = false
     @AppStorage(VerticalTabPreferences.gitModeKey, store: UserDefaults.ghostty) private var gitMode = false
     @AppStorage("SidebarGitHistory", store: UserDefaults.ghostty) private var gitHistory = false
     @AppStorage("SidebarPinnedRepository", store: UserDefaults.ghostty) private var pinnedRepository = ""
@@ -2311,7 +2313,32 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottomLeading) {
+                TerminalGitFeedback(model: git, history: $gitHistory,
+                                    visible: gitRequest.active && !git.showingOutput && git.authentication == nil,
+                                    openTerminal: openGitTerminal, requestPublish: requestPublish)
+                    .padding(12)
+            }
+            .confirmationDialog("Publish branch to remote", isPresented: $confirmingPublish,
+                                titleVisibility: .visible, presenting: publishingRoot) { root in
+                ForEach(git.context?.remotes ?? [], id: \.self) { remote in
+                    Button(remote) {
+                        Task {
+                            guard git.root == root else { return }
+                            await git.push(to: remote, publish: true)
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Push the current branch and set its upstream.")
+            }
         }
+    }
+
+    private func requestPublish() {
+        publishingRoot = git.root
+        confirmingPublish = publishingRoot != nil
     }
 
     private func returnToTerminal() {
@@ -2374,7 +2401,7 @@ private struct VerticalTabLayout<Content: View>: View {
         VStack(spacing: 8) {
             if gitMode {
                 TerminalGitSidebar(model: git, history: $gitHistory, pinnedRepository: $pinnedRepository,
-                                   openTerminal: openGitTerminal)
+                                   openTerminal: openGitTerminal, requestPublish: requestPublish)
             } else {
                 ScrollView {
                     VStack(spacing: 6) {

@@ -33,7 +33,6 @@ final class TerminalGitWorkspace: ObservableObject {
     @Published var draft = ""
     @Published private(set) var generatingCommitMessage = false
     @Published private var running: [String: String] = [:]
-    private var noticeActions: [String: String] = [:]
     @Published private var notices: [String: TerminalGitNotice] = [:]
     @Published var showingOutput = false
     @Published var error: String?
@@ -59,7 +58,6 @@ final class TerminalGitWorkspace: ObservableObject {
     var activeOperation: String? { root.flatMap { running[$0] } }
     var busy: Bool { activeOperation != nil }
     var notice: TerminalGitNotice? { root.flatMap { notices[$0] } }
-    var noticeBelongsToComposer: Bool { root.flatMap { noticeActions[$0] } == "Commit" }
 
     func dismissNotice() {
         if let root { notices[root] = nil }
@@ -678,7 +676,6 @@ final class TerminalGitWorkspace: ObservableObject {
         cancelRepositoryReads()
         let target = target ?? (snapshot.branch.isEmpty ? root : snapshot.branch)
         running[root] = "\(action) · \(TerminalGit.CommandResult.redact(target))"
-        noticeActions[root] = action
         notices[root] = nil
         if action == "Commit" { composerError = nil }
         let output = TerminalGitOutput.shared
@@ -725,10 +722,10 @@ final class TerminalGitWorkspace: ObservableObject {
                 notices[root] = message
                 Task {
                     try? await Task.sleep(for: .seconds(5))
-                    if notices[root] == message { notices[root] = nil }
+                    if notices[root]?.id == message.id { notices[root] = nil }
                 }
             } else if result.cancelled {
-                notices[root] = .init("Sign-in canceled. Repository status was refreshed.")
+                notices[root] = .init("Git sign-in canceled.")
             } else {
                 notices[root] = .failure(action: action, result: result, snapshot: state)
             }
@@ -787,8 +784,7 @@ struct TerminalGitSidebar: View {
     @State private var confirmingForcePush = false
     @State private var abortConfirmation: TerminalGitWorkspace.RecoveryTarget?
     @State private var confirmingAbort = false
-    @State private var publishingRoot: String?
-    @State private var confirmingPublish = false
+    let requestPublish: () -> Void
     @State private var confirmingDraftReplacement = false
     @State private var draftToReplace: (root: String, message: String)?
 
@@ -815,11 +811,6 @@ struct TerminalGitSidebar: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
-                    if let error = model.branchHistoryError {
-                        GitInlineRetry(message: "Couldn’t load history.", details: error) {
-                            Task { await model.loadBranchHistory() }
-                        }
-                    }
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(model.branchCommits) { commit in
@@ -857,33 +848,6 @@ struct TerminalGitSidebar: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            if let error = model.error {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(TerminalGit.CommandResult.redact(error)).font(.caption).textSelection(.enabled)
-                    HStack {
-                        Button("Open in Terminal") { openTerminal(model.root) }
-                        Button("Dismiss") { model.error = nil }
-                    }
-                    .controlSize(.small)
-                }
-            }
-            if let error = model.refreshError {
-                GitInlineRetry(message: "Couldn’t refresh. Showing the last available status.", details: error) {
-                    Task { await model.refresh(history: history) }
-                }
-            }
-            if let status = model.activeOperation {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(status).font(.caption).lineLimit(1).help(status)
-                    Spacer(minLength: 0)
-                    Button("Git Output") { model.showingOutput = true }
-                        .controlSize(.small)
-                }
-            }
-            if let notice = model.notice, history || !model.noticeBelongsToComposer {
-                noticeView(notice)
-            }
         }
         .padding(.horizontal, 8)
         .onAppear { rememberRepository(model.root) }
@@ -898,42 +862,6 @@ struct TerminalGitSidebar: View {
             let target = TerminalGit.CommandResult.redact("\(confirmation.target.remote)/\(confirmation.target.branch)")
             Text("Rewrite \(target) with the local branch history? Git will check that the remote tip hasn’t changed.")
         }
-    }
-
-    private func noticeView(_ notice: TerminalGitNotice) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label(notice.message, systemImage: notice.failed ? "exclamationmark.circle" : "checkmark.circle")
-                .font(.caption)
-                .foregroundStyle(notice.failed ? Color(nsColor: .systemOrange) : .secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-            if notice.failed {
-                ViewThatFits(in: .horizontal) {
-                    HStack { noticeActions(notice) }
-                    VStack(alignment: .leading, spacing: 4) { noticeActions(notice) }
-                }
-                .controlSize(.small)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func noticeActions(_ notice: TerminalGitNotice) -> some View {
-        switch notice.recovery {
-        case .terminal: Button("Open in Terminal") { openTerminal(model.root) }
-        case .changes: Button("Review Changes") { history = false; model.inspect(nil) }
-        case .rebase:
-            Button("Pull (Rebase)") { Task { await model.pull(rebase: true) } }
-                .disabled(model.busy || !model.canRebase)
-        case .publish:
-            Button("Publish Branch…") { requestPublish() }.disabled(model.busy || remotes.isEmpty || !model.canPushToRemote)
-        case .fetch: Button("Fetch") { Task { await model.fetch() } }.disabled(model.busy)
-        case .retryFetch: Button("Retry") { Task { await model.retryFetch() } }.disabled(model.busy)
-        case nil: EmptyView()
-        }
-        Button("Git Output") { model.showingOutput = true }
-        Button { model.dismissNotice() } label: { Image(systemName: "xmark") }
-            .accessibilityLabel("Dismiss Git Message")
     }
 
     private var recoveryBanner: some View {
@@ -973,11 +901,6 @@ struct TerminalGitSidebar: View {
         } message: { _ in
             Text("Aborting discards conflict resolution work for this operation.")
         }
-    }
-
-    private func requestPublish() {
-        publishingRoot = model.root
-        confirmingPublish = publishingRoot != nil
     }
 
     private var contextPicker: some View {
@@ -1138,21 +1061,6 @@ struct TerminalGitSidebar: View {
             remoteSplitButton
                 .frame(maxWidth: .infinity, alignment: .trailing)
             commitComposer(hasStagedChanges: !staged.isEmpty)
-            if let notice = model.notice, model.noticeBelongsToComposer { noticeView(notice) }
-        }
-        .confirmationDialog("Publish branch to remote", isPresented: $confirmingPublish,
-                            titleVisibility: .visible, presenting: publishingRoot) { root in
-            ForEach(remotes, id: \.self) { remote in
-                Button(remote) {
-                    Task {
-                        guard model.root == root else { return }
-                        await model.push(to: remote, publish: true)
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Push the current branch and set its upstream.")
         }
     }
 
@@ -1213,19 +1121,6 @@ struct TerminalGitSidebar: View {
                 .lineLimit(4...7)
                 .padding(10)
 
-            if let error = model.composerError {
-                HStack(alignment: .top, spacing: 4) {
-                    Text(TerminalGit.CommandResult.redact(error)).font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button { model.composerError = nil } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("Dismiss Commit Message Error")
-                        .controlSize(.small)
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
-            }
             HStack {
                 Button(action: requestCommitMessage) {
                     if model.generatingCommitMessage {

@@ -91,6 +91,9 @@ import Testing
     }
     #expect(TerminalGitNotice.failure(action: "Push", result: failure("fatal: has no upstream branch"), snapshot: nil).recovery == .publish)
     #expect(TerminalGitNotice.failure(action: "Fetch", result: failure("Could not resolve host"), snapshot: nil).recovery == .retryFetch)
+    let rejectedPush = TerminalGitNotice.failure(action: "Push", result: failure("non-fast-forward"), snapshot: nil)
+    #expect(rejectedPush.recovery == .fetch)
+    #expect(rejectedPush.message == "Push rejected. Fetch remote changes before retrying.")
     #expect(TerminalGitNotice.failure(action: "Fetch", result: failure("Permission denied (publickey)."), snapshot: nil).recovery == .terminal)
     #expect(TerminalGitNotice.failure(action: "Push", result: failure("", timedOut: true), snapshot: nil).message.contains("timed out"))
 }

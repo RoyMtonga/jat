@@ -1,10 +1,11 @@
 import SwiftUI
 
-struct TerminalGitNotice: Equatable {
+struct TerminalGitNotice {
     enum Recovery: Equatable {
         case terminal, changes, rebase, publish, fetch, retryFetch
     }
 
+    let id = UUID()
     let message: String
     let recovery: Recovery?
     let failed: Bool
@@ -46,7 +47,7 @@ struct TerminalGitNotice: Equatable {
             return .init("\(action) needs an upstream branch.", recovery: isPush ? .publish : .terminal)
         }
         if matches("stale info", "non-fast-forward", "(fetch first)") {
-            return .init("Push was rejected because the remote branch changed. Fetch to review it.", recovery: .fetch)
+            return .init("Push rejected. Fetch remote changes before retrying.", recovery: .fetch)
         }
         if matches("host key verification failed", "remote host identification has changed") {
             return .init("Git couldn’t verify the SSH host. Review the connection in a terminal.", recovery: .terminal)

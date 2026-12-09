@@ -55,15 +55,6 @@ struct TerminalGitInspector: View {
                 }
                 if selection != .graph { patch }
             }
-            if selection == .graph, let error = model.historyError ?? model.refreshError {
-                GitInlineRetry(message: "Couldn’t refresh the graph.", details: error) {
-                    Task {
-                        await model.refresh(history: false)
-                        if model.historyError != nil { await model.loadHistory() }
-                    }
-                }
-                .padding(8)
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
@@ -458,7 +449,9 @@ struct TerminalGitInspector: View {
                             }
                             if model.loadingHistory { ProgressView().padding(10) }
                             if model.commits.isEmpty && !model.loadingHistory {
-                                Text("No commits").foregroundStyle(.secondary).padding(10)
+                                if model.historyError == nil && model.refreshError == nil {
+                                    Text("No commits").foregroundStyle(.secondary).padding(10)
+                                }
                             }
                         } header: {
                             HStack(spacing: 10) {
