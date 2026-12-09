@@ -22,7 +22,7 @@ enum TerminalGit {
         var staged: Bool { id.staged }
     }
 
-    struct Snapshot {
+    struct Snapshot: Equatable {
         var branch = ""
         var head: String?
         var upstream: String?
@@ -124,26 +124,70 @@ enum TerminalGit {
         var errorDescription: String? { message }
     }
 
-    // Keep Git off the UI thread and serialize changes to the index across windows.
-    private static let queue = DispatchQueue(label: "dev.royy.jat.git", qos: .userInitiated)
+    private static let interactiveReads = readQueue("interactive", qos: .userInitiated)
+    private static let backgroundReads = readQueue("background", qos: .utility)
     private static let outputLimit = 8 * 1024 * 1024
     static let pageSize = 200
+    static let timing = OSSignposter(subsystem: "dev.royy.jat", category: "GitPerformance")
 
-    static func run<T>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+    private static func readQueue(_ name: String, qos: QualityOfService) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = "dev.royy.jat.git." + name
+        queue.qualityOfService = qos
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }
+
+    private final class ReadCancellation: Sendable {
+        private struct State {
+            var cancelled = false
+            var wake: (@Sendable () -> Void)?
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var isCancelled: Bool { state.withLock { $0.cancelled } }
+
+        func setWake(_ wake: (@Sendable () -> Void)?) {
+            let cancelled = state.withLock {
+                $0.wake = wake
+                return $0.cancelled
+            }
+            if cancelled { wake?() }
+        }
+
+        func cancel() {
+            let wake = state.withLock {
+                $0.cancelled = true
+                return $0.wake
+            }
+            wake?()
+        }
+    }
+
+    @TaskLocal private static var readCancellation: ReadCancellation?
+
+    static func checkReadCancellation() throws {
+        if readCancellation?.isCancelled == true { throw CancellationError() }
+    }
+
+    static func run<T: Sendable>(background: Bool = false, _ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try Task.checkCancellation()
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let cancellation = ReadCancellation()
+        let queue = background ? backgroundReads : interactiveReads
         let result: T = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async {
-                    if cancelled.withLock({ $0 }) {
-                        continuation.resume(throwing: CancellationError())
-                    } else {
-                        continuation.resume(with: Result(catching: operation))
+                queue.addOperation {
+                    let result = Result {
+                        try $readCancellation.withValue(cancellation) {
+                            try checkReadCancellation()
+                            return try operation()
+                        }
                     }
+                    continuation.resume(with: result)
                 }
             }
         } onCancel: {
-            cancelled.withLock { $0 = true }
+            cancellation.cancel()
         }
         try Task.checkCancellation()
         return result
@@ -151,6 +195,7 @@ enum TerminalGit {
 
     static func git(_ arguments: [String], in path: String, readOnly: Bool = true) throws -> Data {
         let result = try command(arguments, in: path, readOnly: readOnly)
+        try checkReadCancellation()
         guard result.succeeded else {
             throw Failure(message: result.failureText)
         }
@@ -160,7 +205,8 @@ enum TerminalGit {
 
     static func command(
         _ arguments: [String], in path: String, readOnly: Bool,
-        timeout: Double = 60, outputLimit: Int = Self.outputLimit, askPass: TerminalGitAskPass? = nil
+        timeout: Double = 60, outputLimit: Int = Self.outputLimit, askPass: TerminalGitAskPass? = nil,
+        input: FileHandle? = nil
     ) throws -> CommandResult {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else {
             throw Failure(message: "Git is unavailable. Install Apple’s Command Line Tools to use Jat Git.")
@@ -182,18 +228,39 @@ enum TerminalGit {
         }
         if readOnly { environment["GIT_OPTIONAL_LOCKS"] = "0" }
         process.environment = environment
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = input ?? FileHandle.nullDevice
         let pipes = [Pipe(), Pipe()]
         process.standardOutput = pipes[0]
         process.standardError = pipes[1]
         let started = Date()
         let clock = ContinuousClock()
-        let start = clock.now
+        let deadline = clock.now.advanced(by: .seconds(timeout))
+        let wake = Pipe()
+        let status = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let signal: @Sendable () -> Void = {
+            var byte: UInt8 = 1
+            while Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) < 0 && errno == EINTR {}
+        }
+        process.terminationHandler = { process in
+            status.withLock { $0 = process.terminationStatus }
+            signal()
+        }
+        try checkReadCancellation()
         try process.run()
+        let pid = process.processIdentifier
+        let isolatedGroup = getpgid(pid) == pid && getpgrp() != pid
+        let target = isolatedGroup ? -pid : pid
+        readCancellation?.setWake(signal)
+        askPass?.setCancellationWake(signal)
+        defer {
+            readCancellation?.setWake(nil)
+            askPass?.setCancellationWake(nil)
+        }
 
         let readers = pipes.map(\.fileHandleForReading)
         defer { for reader in readers { try? reader.close() } }
         var pollers = readers.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        pollers.append(pollfd(fd: wake.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0))
         var streams = [Data(), Data()]
         var truncated = [false, false]
         let limits = [outputLimit, 64 * 1024]
@@ -201,32 +268,33 @@ enum TerminalGit {
         var timedOut = false
         var cancelled = false
 
-        while process.isRunning || pollers.contains(where: { $0.fd >= 0 }) {
-            cancelled = askPass?.isCancelled == true
-            if cancelled || clock.now >= start.advanced(by: .seconds(timeout)) {
+        while status.withLock({ $0 == nil }) || pollers.prefix(2).contains(where: { $0.fd >= 0 }) {
+            cancelled = askPass?.isCancelled == true || readCancellation?.isCancelled == true
+            let remainingTime = clock.now.duration(to: deadline)
+            if cancelled || remainingTime <= .zero {
                 timedOut = !cancelled
-                let pid = process.processIdentifier
-                // Foundation normally starts the child in its own process group.
-                // Stop its helpers as well when the group is separate from Jat.
-                let isolatedGroup = getpgid(pid) == pid && getpgrp() != pid
-                if isolatedGroup || process.isRunning {
-                    let target = isolatedGroup ? -pid : pid
+                if isolatedGroup || status.withLock({ $0 == nil }) {
                     _ = Darwin.kill(target, SIGTERM)
                     let grace = clock.now.advanced(by: .milliseconds(500))
-                    while (isolatedGroup ? Darwin.kill(target, 0) == 0 : process.isRunning),
+                    while (isolatedGroup ? Darwin.kill(target, 0) == 0 : status.withLock({ $0 == nil })),
                           clock.now < grace { Thread.sleep(forTimeInterval: 0.02) }
-                    if isolatedGroup || process.isRunning { _ = Darwin.kill(target, SIGKILL) }
+                    if isolatedGroup || status.withLock({ $0 == nil }) { _ = Darwin.kill(target, SIGKILL) }
                 }
                 break
             }
-            let ready = pollers.withUnsafeMutableBufferPointer { Darwin.poll($0.baseAddress, nfds_t($0.count), 100) }
+            let time = remainingTime.components
+            let milliseconds = Int32(clamping: time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000 + 1)
+            let ready = pollers.withUnsafeMutableBufferPointer { Darwin.poll($0.baseAddress, nfds_t($0.count), milliseconds) }
             if ready < 0, errno == EINTR { continue }
             if ready < 0 {
-                if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
+                if isolatedGroup || status.withLock({ $0 == nil }) { _ = Darwin.kill(target, SIGKILL) }
+                if status.withLock({ $0 == nil }) { process.waitUntilExit() }
                 throw Failure(message: "Jat couldn’t read Git output. Check the repository before retrying.")
             }
-            for index in pollers.indices where pollers[index].revents != 0 {
+            if pollers[2].revents & Int16(POLLIN) != 0 {
+                _ = buffer.withUnsafeMutableBytes { Darwin.read(pollers[2].fd, $0.baseAddress, $0.count) }
+            }
+            for index in 0..<2 where pollers[index].revents != 0 {
                 let fd = pollers[index].fd
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
                 if count < 0 && errno == EINTR { continue }
@@ -244,9 +312,15 @@ enum TerminalGit {
                 truncated[index] = truncated[index] || count > remaining
             }
         }
-        process.waitUntilExit()
+        let exitStatus: Int32
+        if let completed = status.withLock({ $0 }) {
+            exitStatus = completed
+        } else {
+            process.waitUntilExit()
+            exitStatus = process.terminationStatus
+        }
         return CommandResult(started: started, duration: Date().timeIntervalSince(started),
-                             status: process.terminationStatus, timedOut: timedOut,
+                             status: exitStatus, timedOut: timedOut,
                              stdout: askPass?.scrub(streams[0]) ?? streams[0],
                              stderr: askPass?.scrub(streams[1]) ?? streams[1],
                              stdoutTruncated: truncated[0], stderrTruncated: truncated[1],
@@ -371,11 +445,21 @@ enum TerminalGit {
     }
 
     static func snapshot(_ path: String) throws -> Snapshot {
+        try withLineCounts(status(path), in: path)
+    }
+
+    static func status(_ path: String) throws -> Snapshot {
         var result = try parseStatus(git(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], in: path))
         result.operation = try operationState(in: path)
+        return result
+    }
+
+    static func withLineCounts(_ snapshot: Snapshot, in path: String) throws -> Snapshot {
+        var result = snapshot
         let diff = ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"]
-        let unstaged = try counts(git(diff, in: path))
-        let staged = try counts(git(diff + ["--cached"], in: path))
+        let unstaged = result.changes.contains { !$0.staged && $0.status != "?" }
+            ? try counts(git(diff, in: path)) : [:]
+        let staged = result.changes.contains(where: \.staged) ? try counts(git(diff + ["--cached"], in: path)) : [:]
         for index in result.changes.indices {
             let row = result.changes[index]
             result.changes[index].counts = (row.staged ? staged : unstaged)[row.path]
@@ -540,46 +624,5 @@ extension TerminalGit {
         }
         result.path = "/" + (path + ["commit", id]).joined(separator: "/")
         return result.url
-    }
-
-    static func reviewPatch(_ raw: String, path: String? = nil, in root: String,
-                            before: String?, after: String?, workingTree: Bool) -> TerminalGitPatch {
-        var patch = TerminalGitPatch(raw, path: path)
-        for fileIndex in patch.files.indices {
-            let file = patch.files[fileIndex]
-            guard !file.hunks.isEmpty else { continue }
-            func tokens(_ path: String?, revision: String?, working: Bool) -> [Int: [TerminalGitSyntax.Token]] {
-                guard let path, TerminalGitSyntax.supports(path) else { return [:] }
-                let data: Data?
-                if working {
-                    let file = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(path)
-                    guard file.path.hasPrefix(root + "/"), file.resolvingSymlinksInPath().path == file.path,
-                          let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                          info.isRegularFile == true, let size = info.fileSize, size <= TerminalGitSyntax.byteLimit,
-                          let handle = try? FileHandle(forReadingFrom: file) else { return [:] }
-                    defer { try? handle.close() }
-                    data = try? handle.read(upToCount: TerminalGitSyntax.byteLimit + 1)
-                } else if let revision {
-                    let object = "\(revision):\(path)"
-                    guard let rawSize = try? git(["cat-file", "-s", object], in: root),
-                          let size = Int(String(decoding: rawSize, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
-                          size <= TerminalGitSyntax.byteLimit else { return [:] }
-                    data = try? git(["cat-file", "blob", object], in: root)
-                } else {
-                    return [:]
-                }
-                return TerminalGitSyntax.highlight(data.flatMap { String(data: $0, encoding: .utf8) }, path: path)
-            }
-            let old = tokens(file.oldPath, revision: before, working: false)
-            let new = tokens(file.newPath, revision: after, working: workingTree)
-            for hunk in file.hunks.indices {
-                for index in file.hunks[hunk].lines.indices {
-                    let line = file.hunks[hunk].lines[index]
-                    patch.files[fileIndex].hunks[hunk].lines[index].oldTokens = line.old.flatMap { old[$0] } ?? []
-                    patch.files[fileIndex].hunks[hunk].lines[index].tokens = line.new.flatMap { new[$0] } ?? []
-                }
-            }
-        }
-        return patch
     }
 }

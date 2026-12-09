@@ -2163,14 +2163,12 @@ private struct VerticalTabLayout<Content: View>: View {
         let directory: String?
         let pinned: String?
         let active: Bool
-        let history: Bool
-        let graph: Bool
     }
 
     private var gitRequest: GitRequest {
-        .init(directory: gitDirectory, pinned: pinnedRepository.isEmpty ? nil : pinnedRepository,
-              active: (visible && gitMode) || git.inspector != nil || git.showingOutput,
-              history: gitHistory, graph: git.inspector == .graph || git.fromGraph)
+        .init(directory: pinnedRepository.isEmpty ? gitDirectory : nil,
+              pinned: pinnedRepository.isEmpty ? nil : pinnedRepository,
+              active: (visible && gitMode) || git.inspector != nil || git.showingOutput)
     }
 
     init(controller: TerminalController, @ViewBuilder content: () -> Content) {
@@ -2234,22 +2232,30 @@ private struct VerticalTabLayout<Content: View>: View {
         .task(id: gitRequest) {
             let request = gitRequest
             guard request.active else { return }
-            await git.follow(request.directory, pinned: request.pinned)
+            await git.open(request.directory, pinned: request.pinned, history: gitHistory)
             while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                if controller?.window?.isVisible == true {
+                    await git.refresh(history: gitHistory)
+                }
+            }
+        }
+        .task(id: gitRequest.active) {
+            while !Task.isCancelled, gitRequest.active {
                 if controller?.window?.isVisible == true {
                     let directories = Set(TerminalController.all.flatMap { terminal in
                         terminal.surfaceTree.compactMap(\.pwd)
                     })
                     await git.discoverRepositories(directories)
-                    await git.refresh(history: request.history)
                 }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard gitRequest.active else { return }
-            Task { await git.refresh(history: gitRequest.history) }
+            Task { await git.refresh(history: gitHistory) }
         }
+        .onChange(of: gitHistory) { git.showBranchHistory($0) }
         .onChange(of: gitMode) { enabled in
             if !enabled && (git.inspector != nil || git.showingOutput) { returnToTerminal() }
         }

@@ -28,6 +28,9 @@ import Testing
     _ = try git("add", "--", "-test file")
     try "third\n".write(to: file, atomically: true, encoding: .utf8)
     let pending = try TerminalGit.snapshot(root.path)
+    let quick = try TerminalGit.status(root.path)
+    #expect(quick.changes.allSatisfy { $0.counts == nil })
+    #expect(try TerminalGit.withLineCounts(quick, in: root.path) == pending)
     #expect(pending.changes.map(\.staged) == [true, false])
     #expect(pending.changes.allSatisfy { $0.counts == .init(additions: 1, deletions: 1) })
     _ = try git("commit", "-m", "Second")
@@ -52,6 +55,79 @@ import Testing
     _ = try TerminalGit.git(["switch", "--no-guess", "--no-overwrite-ignore", "--", "preview"],
                             in: linked.path, readOnly: false)
     #expect(try TerminalGit.snapshot(linked.path).branch == "preview")
+}
+
+@Test func highlightsMultipleGitBlobsWithinOneFileBatch() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    func git(_ args: String...) throws {
+        _ = try TerminalGit.git(args, in: root.path, readOnly: false)
+    }
+
+    try git("init", "-b", "main")
+    try git("config", "user.name", "Jat Test")
+    try git("config", "user.email", "jat@example.invalid")
+    try git("config", "commit.gpgsign", "false")
+    let paths = ["main file.ts", "line\nbreak.ts"]
+    for path in paths {
+        try "const value = 12\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+    }
+    try git("add", ".")
+    try git("commit", "-m", "Initial")
+    for path in paths {
+        try "const value = 34\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+    }
+    try git("add", ".")
+    let raw = String(decoding: try TerminalGit.stagedPatch(in: root.path), as: UTF8.self)
+    let patch = TerminalGitPatch(raw)
+    let source = TerminalGit.HighlightSource(before: "HEAD", after: "", workingTree: false)
+    let highlighted = try TerminalGit.highlightFiles(patch.files, source: source, in: root.path)
+    #expect(highlighted.count == 2)
+    for file in highlighted {
+        let lines = try #require(file.hunks.first?.lines)
+        #expect(lines.contains { !$0.oldTokens.isEmpty })
+        #expect(lines.contains { !$0.tokens.isEmpty })
+    }
+}
+
+@MainActor
+@Test func gitWorkspaceRestoresCachedStatusAndTracksBranchSwitches() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let first = root.appendingPathComponent("first")
+    let second = root.appendingPathComponent("second")
+    for (directory, branch) in [(first, "main"), (second, "other")] {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        _ = try TerminalGit.git(["init", "-b", branch], in: directory.path, readOnly: false)
+    }
+    _ = try TerminalGit.git(["-c", "user.name=Jat Test", "-c", "user.email=jat@example.invalid",
+                             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial"],
+                             in: first.path, readOnly: false)
+    _ = try TerminalGit.git(["branch", "review"], in: first.path, readOnly: false)
+
+    let workspace = TerminalGitWorkspace()
+    await workspace.follow(first.path, pinned: nil)
+    await workspace.refresh(history: true)
+    #expect(workspace.snapshot.branch == "main")
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while (workspace.context == nil || workspace.branchCommits.isEmpty), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(workspace.context?.branches.contains("review") == true)
+    try #require(workspace.branchCommits.count == 1)
+
+    await workspace.switchBranch("review")
+    #expect(workspace.snapshot.branch == "review")
+    #expect(!workspace.busy)
+    await workspace.follow(second.path, pinned: nil)
+    await workspace.refresh(history: true)
+    #expect(workspace.snapshot.branch == "other")
+    #expect(workspace.branchCommits.isEmpty)
+    await workspace.follow(first.path, pinned: nil)
+    #expect(workspace.snapshot.branch == "review")
+    #expect(workspace.branchCommits.count == 1)
 }
 
 @Test func gitCommitDetailsAndReview() throws {

@@ -128,3 +128,40 @@ import Testing
     #expect(!timedOut.succeeded)
     #expect(timedOut.duration < 2)
 }
+
+@Test func gitCommandDrainsBothStreamsAndKeepsOutputLimits() throws {
+    let result = try TerminalGit.command(
+        ["-c", "alias.jat-test-output=!head -c 90000 /dev/zero; head -c 90000 /dev/zero >&2; printf tail >&2",
+         "jat-test-output"], in: FileManager.default.temporaryDirectory.path, readOnly: true, outputLimit: 1024
+    )
+    #expect(result.succeeded)
+    #expect(result.stdout.count == 1024)
+    #expect(result.stderr.count == 64 * 1024)
+    #expect(result.stderr.suffix(4) == Data("tail".utf8))
+    #expect(result.stdoutTruncated)
+    #expect(result.stderrTruncated)
+}
+
+@Test func cancellingGitReadWakesRunnerAfterOutputCloses() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let task = Task {
+        try await TerminalGit.run {
+            try TerminalGit.command(["-c", "alias.jat-test-wait=!exec 1>&- 2>&-; touch started; sleep 6; touch survived",
+                                     "jat-test-wait"], in: directory.path, readOnly: true)
+        }
+    }
+    defer { task.cancel() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    let started = directory.appendingPathComponent("started").path
+    while !FileManager.default.fileExists(atPath: started), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(FileManager.default.fileExists(atPath: started))
+    let cancelled = ContinuousClock.now
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+    #expect(cancelled.duration(to: .now) < .seconds(2))
+    #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("survived").path))
+}

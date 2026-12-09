@@ -92,7 +92,8 @@ struct TerminalGitInspector: View {
                 .padding()
             } else if let diff = model.diff {
                 TerminalGitDiffView(patch: diff, split: $split, jumpPath: model.jumpPath,
-                                    commit: reviewedCommit, details: model.details)
+                                    commit: reviewedCommit, details: model.details,
+                                    fileVisibility: model.setDiffFileVisible)
                     .id(title)
             } else {
                 ProgressView().padding()

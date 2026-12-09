@@ -45,6 +45,7 @@ final class TerminalGitAskPass: Sendable {
         var closed = false
         var client: (fd: Int32, id: UUID)?
         var answers: [String] = []
+        var cancellationWake: (@Sendable () -> Void)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -89,10 +90,20 @@ final class TerminalGitAskPass: Sendable {
     deinit { finish() }
 
     func cancel() {
-        state.withLock {
+        let wake = state.withLock {
             $0.cancelled = true
             Self.closeClient(&$0)
+            return $0.cancellationWake
         }
+        wake?()
+    }
+
+    func setCancellationWake(_ wake: (@Sendable () -> Void)?) {
+        let cancelled = state.withLock {
+            $0.cancellationWake = wake
+            return $0.cancelled
+        }
+        if cancelled { wake?() }
     }
 
     func finish() {

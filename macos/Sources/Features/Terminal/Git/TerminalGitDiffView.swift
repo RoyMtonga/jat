@@ -27,6 +27,7 @@ struct TerminalGitDiffView: View {
     let jumpPath: String?
     let commit: TerminalGit.Commit?
     let details: TerminalGit.CommitDetails?
+    let fileVisibility: (Int, Bool) -> Void
 
     @State private var collapsed: Set<Int> = []
     @State private var requestedFile: Int?
@@ -94,6 +95,9 @@ struct TerminalGitDiffView: View {
                         } else {
                             ForEach(patch.files) { file in
                                 fileSection(file).id(file.id)
+                                    .onAppear { fileVisibility(file.id, !collapsed.contains(file.id)) }
+                                    .onChange(of: collapsed.contains(file.id)) { fileVisibility(file.id, !$0) }
+                                    .onDisappear { fileVisibility(file.id, false) }
                             }
                         }
                     }
