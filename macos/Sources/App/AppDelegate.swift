@@ -237,6 +237,8 @@ class AppDelegate: NSObject,
         ghosttyConfigDidChange(config: ghostty.config)
         restartWorkspace?.restore(using: ghostty)
         restartWorkspace = nil
+        menuCheckForUpdates?.isHidden = !updateController.hasReleaseFeed
+        if updateController.hasReleaseFeed { updateController.startUpdater() }
 
         // Register our service provider. This must happen after everything is initialized.
         NSApp.servicesProvider = ServiceProvider()
@@ -838,7 +840,7 @@ class AppDelegate: NSObject,
         // explicitly false (NO), auto-updates are disabled. Otherwise, we use the behavior
         // defined by our "auto-update" configuration (if set) or fall back to Sparkle
         // user-based defaults.
-        if Bundle.main.infoDictionary?["SUEnableAutomaticChecks"] as? Bool == false {
+        if !updateController.hasReleaseFeed || Bundle.main.infoDictionary?["SUEnableAutomaticChecks"] as? Bool == false {
             updateController.updater.automaticallyChecksForUpdates = false
             updateController.updater.automaticallyDownloadsUpdates = false
         } else if let autoUpdate = config.autoUpdate {

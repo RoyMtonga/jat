@@ -12,6 +12,16 @@ class UpdateController {
     private(set) var updater: SPUUpdater
     private let userDriver: UpdateDriver
 
+    static var releaseFeedURL: URL? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "JatUpdateFeedURL") as? String,
+              let url = URL(string: value), url.scheme == "https", url.host != nil,
+              let signingKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+              Data(base64Encoded: signingKey)?.count == 32 else { return nil }
+        return url
+    }
+
+    var hasReleaseFeed: Bool { Self.releaseFeedURL != nil }
+
     var viewModel: UpdateViewModel {
         userDriver.viewModel
     }
@@ -60,6 +70,7 @@ class UpdateController {
     ///
     /// This is typically connected to a menu item action.
     func checkForUpdates() {
+        guard hasReleaseFeed else { return }
         // If we're already idle, then just check for updates immediately.
         if viewModel.state == .idle {
             updater.checkForUpdates()

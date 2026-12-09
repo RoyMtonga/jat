@@ -12,6 +12,8 @@ macos/build.nu --configuration ReleaseLocal --stage-update
 
 Then choose **Jat → Restart to Update…**. Jat finds the staged bundle next to a local ReleaseLocal build, or lets you choose a separate signed Jat bundle. It keeps the previous bundle beside the installed app in a hidden `.Jat-previous-….app` folder.
 
+Release builds can enable **Check for Updates** by setting the Xcode build settings `JAT_UPDATE_FEED_URL` to a Jat HTTPS appcast and `JAT_UPDATE_PUBLIC_ED_KEY` to the corresponding Sparkle public key. Keep the private signing key in the release signing environment.
+
 ## Sidebar and tool icons
 
 Press **⌘B** to show or hide the sidebar. Press **⌘⇧B** to switch between Tabs and Git. If the sidebar is hidden, the shortcut opens it in the other view. Drag the divider to change its width. The **+** button opens a new tab. Select a tab in the sidebar to switch to it. You can also switch views using the Terminal and Git buttons at the bottom left.
