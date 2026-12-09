@@ -1092,7 +1092,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         shouldCascadeWindows = false
     }
 
-    fileprivate let verticalTabNavigation = VerticalTabNavigationState()
     private var verticalTitlebarControls: [NSView] = []
     private weak var verticalTitleLabel: NSTextField?
     private var verticalTitleObservation: NSKeyValueObservation?
@@ -1101,7 +1100,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     private weak var verticalSidebarBackdrop: VerticalSidebarBackdrop?
     private var verticalSidebarBackdropWidth: NSLayoutConstraint?
     private var verticalToggleOffset: NSLayoutConstraint?
-    private var verticalNavigationSpacing: NSLayoutConstraint?
     fileprivate var animateNextSidebarChange = false
 
     override func windowDidLoad() {
@@ -1381,7 +1379,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         verticalSidebarBackdrop?.isHidden = width <= 0
         verticalSidebarBorderOffset?.constant = max(0, width - 0.5)
         verticalToggleOffset?.constant = width
-        verticalNavigationSpacing?.constant = min(8, width)
         verticalSidebarBorder?.alphaValue = min(1, width / 12)
         verticalSidebarBorder?.isHidden = width <= 0
     }
@@ -1408,17 +1405,11 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let newTab = NonDraggableHostingView(rootView: VerticalTitlebarButton(
             icon: "plus", label: "New Tab"
         ) { [weak self] in self?.newTab(nil) })
-        let navigation = NonDraggableHostingView(rootView: VerticalTabNavigation(
-            state: verticalTabNavigation
-        ) { [weak self] offset in
-            self?.selectAdjacentVerticalTab(offset: offset)
-        })
         if #available(macOS 13.3, *) {
             // These views are already positioned inside the title bar by AppKit.
             // Applying the window's safe area again pushes their buttons below it.
             toggle.safeAreaRegions = []
             newTab.safeAreaRegions = []
-            navigation.safeAreaRegions = []
         }
         window.titleVisibility = .hidden
         guard let content = window.contentView, let frameView = content.superview else { return }
@@ -1430,9 +1421,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         verticalTitleLabel = title
         let toggleSize = toggle.fittingSize
         let newTabSize = newTab.fittingSize
-        let navigationSize = navigation.fittingSize
-        verticalTitlebarControls = [toggle, navigation, newTab]
-        for view in [title, toggle, navigation, newTab] as [NSView] {
+        verticalTitlebarControls = [toggle, newTab]
+        for view in [title, toggle, newTab] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             frameView.addSubview(view, positioned: .above, relativeTo: nil)
         }
@@ -1456,8 +1446,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let toggleOffset = toggle.trailingAnchor.constraint(equalTo: content.leadingAnchor)
         toggleOffset.priority = .defaultHigh
         verticalToggleOffset = toggleOffset
-        let navigationSpacing = navigation.leadingAnchor.constraint(equalTo: toggle.trailingAnchor)
-        verticalNavigationSpacing = navigationSpacing
         let titleTrailing = title.trailingAnchor.constraint(
             lessThanOrEqualTo: newTab.leadingAnchor, constant: -8
         )
@@ -1472,11 +1460,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             newTab.centerYAnchor.constraint(equalTo: rowCenter, constant: rowInset),
             newTab.widthAnchor.constraint(equalToConstant: newTabSize.width),
             newTab.heightAnchor.constraint(equalToConstant: newTabSize.height),
-            navigationSpacing,
-            navigation.centerYAnchor.constraint(equalTo: rowCenter, constant: rowInset),
-            navigation.widthAnchor.constraint(equalToConstant: navigationSize.width),
-            navigation.heightAnchor.constraint(equalToConstant: navigationSize.height),
-            title.leadingAnchor.constraint(equalTo: navigation.trailingAnchor, constant: 10),
+            title.leadingAnchor.constraint(equalTo: toggle.trailingAnchor, constant: 8),
             title.centerYAnchor.constraint(equalTo: rowCenter, constant: rowInset),
             title.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
             titleTrailing,
@@ -1525,26 +1509,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             return false
         }
         return true
-    }
-
-    fileprivate func updateVerticalTabNavigation(windows: [NSWindow], selected: NSWindow?) {
-        let index = windows.firstIndex { $0 === selected }
-        let canGoBack = index.map { $0 > 0 } ?? false
-        let canGoForward = index.map { $0 + 1 < windows.count } ?? false
-        if verticalTabNavigation.canGoBack != canGoBack {
-            verticalTabNavigation.canGoBack = canGoBack
-        }
-        if verticalTabNavigation.canGoForward != canGoForward {
-            verticalTabNavigation.canGoForward = canGoForward
-        }
-    }
-
-    fileprivate func selectAdjacentVerticalTab(offset: Int) {
-        guard let window, let group = window.tabGroup,
-              let index = group.windows.firstIndex(where: { $0 === group.selectedWindow }),
-              let target = group.windows[safe: index + offset] else { return }
-        selectVerticalTab(target)
-        updateVerticalTabNavigation(windows: group.windows, selected: group.selectedWindow)
     }
 
     @discardableResult
@@ -2034,51 +1998,6 @@ private final class VerticalSidebarBorder: NSView {
     }
 }
 
-@MainActor
-private final class VerticalTabNavigationState: ObservableObject {
-    @Published var canGoBack = false
-    @Published var canGoForward = false
-}
-
-private struct VerticalTabNavigation: View {
-    @ObservedObject var state: VerticalTabNavigationState
-    let select: (Int) -> Void
-
-    var body: some View {
-        let controls = HStack(spacing: 0) {
-            arrow("chevron.left", label: "Previous Tab", offset: -1, enabled: state.canGoBack)
-            Divider().frame(height: 14)
-            arrow("chevron.right", label: "Next Tab", offset: 1, enabled: state.canGoForward)
-        }
-        .frame(height: 30)
-
-        Group {
-            if #available(macOS 26, *) {
-                controls.glassEffect(.regular, in: Capsule())
-            } else {
-                controls.background(.regularMaterial, in: Capsule())
-            }
-        }
-        .ignoresSafeArea()
-    }
-
-    private func arrow(_ icon: String, label: String, offset: Int, enabled: Bool) -> some View {
-        Button {
-            select(offset)
-        } label: {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 29, height: 30)
-                .contentShape(Rectangle())
-                .opacity(enabled ? 1 : 0.35)
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .accessibilityLabel(label)
-        .help(label)
-    }
-}
-
 private struct VerticalTitlebarButton: View {
     let icon: String
     let label: String
@@ -2367,19 +2286,8 @@ private struct VerticalTabLayout<Content: View>: View {
 
     private func fullscreenHeader(_ controller: TerminalController) -> some View {
         HStack(spacing: 8) {
-            HStack(spacing: shown ? 4 : 0) {
-                VerticalTitlebarButton(icon: "sidebar.left", label: "Toggle Sidebar") { [weak controller] in
-                    controller?.toggleVerticalTabs(nil)
-                }
-
-                if shown {
-                    Spacer(minLength: 0)
-                }
-
-                VerticalTabNavigation(state: controller.verticalTabNavigation) { [weak controller] offset in
-                    controller?.selectAdjacentVerticalTab(offset: offset)
-                }
-                .padding(.trailing, shown ? 8 : 0)
+            VerticalTitlebarButton(icon: "sidebar.left", label: "Toggle Sidebar") { [weak controller] in
+                controller?.toggleVerticalTabs(nil)
             }
             .frame(width: shown ? sidebarWidth : nil, alignment: .leading)
 
@@ -2607,7 +2515,6 @@ private struct VerticalTabLayout<Content: View>: View {
         if gitDirectory != directory { gitDirectory = directory }
         let selected = controller?.window?.tabGroup?.selectedWindow ?? controller?.window
         let group = windows
-        controller?.updateVerticalTabNavigation(windows: group, selected: selected)
         for case let window as TerminalWindow in group {
             window.syncVerticalTabBar()
         }

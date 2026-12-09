@@ -2,7 +2,7 @@
 
 ## Sidebar and tool icons
 
-Press **⌘B** to show or hide the sidebar. Press **⌘⇧B** to switch between Tabs and Git. If the sidebar is hidden, the shortcut opens it in the other view. Drag the divider to change its width. The **+** button opens a new tab, and the title bar arrows switch between adjacent tabs. You can also switch views using the Terminal and Git buttons at the bottom left.
+Press **⌘B** to show or hide the sidebar. Press **⌘⇧B** to switch between Tabs and Git. If the sidebar is hidden, the shortcut opens it in the other view. Drag the divider to change its width. The **+** button opens a new tab. Select a tab in the sidebar to switch to it. You can also switch views using the Terminal and Git buttons at the bottom left.
 
 The left icon follows the tool running in the tab’s focused pane. Next.js, Vite, Bun, pnpm, Node.js, .NET, and Codex have bundled artwork. npm shows a small text label and Claude Code shows a sparkle. A foreground Node.js server or .NET backend can show its own icon when launched through npm or pnpm. The tab shows the detected framework ahead of the runtime or package manager. The tooltip names the framework and includes its runtime when Jat can verify the executable. An idle shell shows a muted terminal icon. Icons work offline. The bundled artwork comes from [SVGL](https://github.com/pheralb/svgl/tree/69f2cee92685f6e933ac7b1d9c9ba81c56568ca2/static/library). The Codex logo belongs to OpenAI. Node.js® is a trademark of the OpenJS Foundation.
 

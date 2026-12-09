@@ -8,7 +8,7 @@ Just Another Terminal is a macOS fork of [Ghostty](https://github.com/ghostty-or
 
 ## What you can do
 
-- **Vertical tabs.** Press **⌘B** to show or hide the sidebar, drag its divider to resize it, and use the title bar arrows to switch tabs. Tab icons follow the tool running in the focused pane.
+- **Vertical tabs.** Press **⌘B** to show or hide the sidebar, drag its divider to resize it, and select a tab in the sidebar to switch to it. Tab icons follow the tool running in the focused pane.
 - **Git in the sidebar.** Use the Git button in the sidebar footer to stage changes, commit, fetch, pull, or push. Browse commit history and open unified or split diffs from the graph.
 - **Commit drafts with Codex.** With Codex CLI signed in, click the sparkles button in the commit composer to draft a message from the staged changes. Review and edit it before committing.
 - **Shell suggestions.** In interactive zsh, type the beginning of a command from your history. Press **Tab** to accept a visible suggestion and **Return** to run the command. When no suggestion is visible, **Tab** uses your regular completion.
