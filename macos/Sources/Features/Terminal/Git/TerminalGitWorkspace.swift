@@ -1174,13 +1174,13 @@ struct TerminalGitSidebar: View {
     }
 
     private enum RemotePrimaryAction {
-        case fetch, publish, pull(Int), push(Int)
+        case fetch, publish, pull(behind: Int, ahead: Int), push(Int)
 
         var title: String {
             switch self {
             case .fetch: "Fetch"
             case .publish: "Publish…"
-            case .pull(let count): "\(count.formatted()) Pull"
+            case .pull(let behind, _): "\(behind.formatted()) Pull"
             case .push(let count): "\(count.formatted()) Push"
             }
         }
@@ -1201,7 +1201,7 @@ struct TerminalGitSidebar: View {
         guard branch.upstream != nil else { return .publish }
         guard let ahead = branch.ahead, let behind = branch.behind else { return .fetch }
         if ahead > 0 && behind == 0 { return .push(ahead) }
-        if behind > 0 && ahead == 0 { return .pull(behind) }
+        if behind > 0 { return .pull(behind: behind, ahead: ahead) }
         return .fetch
     }
 
@@ -1213,7 +1213,11 @@ struct TerminalGitSidebar: View {
             }
             return "Fetch from the configured remote"
         case .publish: return "Choose a remote and set the branch’s upstream"
-        case .pull(let count): return "Pull · \(count.formatted()) behind upstream"
+        case .pull(let behind, let ahead):
+            if ahead > 0 {
+                return "Pull · \(behind.formatted()) behind and \(ahead.formatted()) ahead of upstream. Use Pull (Rebase) from the menu to reconcile diverged branches."
+            }
+            return "Pull · \(behind.formatted()) behind upstream"
         case .push(let count): return "Push · \(count.formatted()) ahead of upstream"
         }
     }
@@ -1229,7 +1233,7 @@ struct TerminalGitSidebar: View {
                 case .push: Task { await model.push() }
                 }
             } label: {
-                Label(action.title, systemImage: action.icon)
+                remoteActionLabel(action)
                     .font(.caption)
                     .padding(.horizontal, 7)
                     .frame(height: 22)
@@ -1316,6 +1320,22 @@ struct TerminalGitSidebar: View {
             RoundedRectangle(cornerRadius: 5)
                 .strokeBorder(Color.primary.opacity(0.10))
                 .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func remoteActionLabel(_ action: RemotePrimaryAction) -> some View {
+        if case .pull(let behind, let ahead) = action, ahead > 0 {
+            HStack(spacing: 5) {
+                Label(behind.formatted(), systemImage: "arrow.down")
+                Label(ahead.formatted(), systemImage: "arrow.up")
+                Text("Pull")
+            }
+            .monospacedDigit()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Pull, \(behind.formatted()) behind and \(ahead.formatted()) ahead")
+        } else {
+            Label(action.title, systemImage: action.icon)
         }
     }
 
