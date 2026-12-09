@@ -1,5 +1,17 @@
 # Jat user guide
 
+## Restarting and updating
+
+Choose **Jat → Restart Jat** to reopen your workspace in one step. Jat restores tab order, working directories, split and floating panes, and the selected tab. Shells restart in their saved folders. If terminal programs are still running, Jat asks before stopping them.
+
+For a local update, build into the staging directory while Jat is open:
+
+```sh
+macos/build.nu --configuration ReleaseLocal --stage-update
+```
+
+Then choose **Jat → Restart to Update…**. Jat finds the staged bundle next to a local ReleaseLocal build, or lets you choose a separate signed Jat bundle. It keeps the previous bundle beside the installed app in a hidden `.Jat-previous-….app` folder.
+
 ## Sidebar and tool icons
 
 Press **⌘B** to show or hide the sidebar. Press **⌘⇧B** to switch between Tabs and Git. If the sidebar is hidden, the shortcut opens it in the other view. Drag the divider to change its width. The **+** button opens a new tab. Select a tab in the sidebar to switch to it. You can also switch views using the Terminal and Git buttons at the bottom left.

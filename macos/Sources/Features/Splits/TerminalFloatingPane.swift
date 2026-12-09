@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct TerminalFloatingPane: Equatable {
+struct TerminalFloatingPane: Codable, Equatable {
     var frame: CGRect?
     var minimized = false
     var order: Int

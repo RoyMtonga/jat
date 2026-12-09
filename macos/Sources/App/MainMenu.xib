@@ -135,6 +135,18 @@
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="kCx-OE-vgT"/>
+                            <menuItem title="Restart Jat" id="Jat-Restart-App">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="restartJat:" target="bbz-4X-AYv" id="Jat-Restart-AppAction"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Restart to Update…" id="Jat-Restart-Update">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="restartToUpdate:" target="bbz-4X-AYv" id="Jat-Restart-UpdateAction"/>
+                                </connections>
+                            </menuItem>
                             <menuItem title="Quit Jat" id="4sb-4s-VLi">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>

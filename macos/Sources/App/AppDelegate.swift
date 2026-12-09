@@ -4,6 +4,7 @@ import UserNotifications
 import OSLog
 import Sparkle
 import GhosttyKit
+import UniformTypeIdentifiers
 
 class AppDelegate: NSObject,
                     ObservableObject,
@@ -185,7 +186,13 @@ class AppDelegate: NSObject,
 
     // MARK: - NSApplicationDelegate
 
+    private var restartWorkspace: RestartWorkspace?
+    private var restartingLocally = false
+    private(set) var hasRestartWorkspace = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        restartWorkspace = RestartWorkspace.pending()
+        hasRestartWorkspace = restartWorkspace != nil
         #if DEBUG
         if
             let suite = UserDefaults.ghosttySuite,
@@ -228,6 +235,8 @@ class AppDelegate: NSObject,
 
         // Initial config loading
         ghosttyConfigDidChange(config: ghostty.config)
+        restartWorkspace?.restore(using: ghostty)
+        restartWorkspace = nil
 
         // Register our service provider. This must happen after everything is initialized.
         NSApp.servicesProvider = ServiceProvider()
@@ -383,13 +392,19 @@ class AppDelegate: NSObject,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if restartingLocally { return .terminateNow }
         let windows = NSApplication.shared.windows
         if windows.isEmpty { return .terminateNow }
 
-        // If we've already accepted to install an update, then we don't need to
-        // confirm quit. The user is already expecting the update to happen.
         if updateController.shouldTerminateWithoutWarning {
-            return .terminateNow
+            guard confirmRestart() else { return .terminateCancel }
+            do {
+                try RestartWorkspace.save()
+                return .terminateNow
+            } catch {
+                NSApp.presentError(error)
+                return .terminateCancel
+            }
         }
 
         // If the user is shutting down, restarting, or logging out, we don't confirm quit.
@@ -1004,6 +1019,53 @@ class AppDelegate: NSObject,
     @IBAction func checkForUpdates(_ sender: Any?) {
         updateController.checkForUpdates()
         // UpdateSimulator.happyPath.simulate(with: updateViewModel)
+    }
+
+    @MainActor @IBAction func restartJat(_ sender: Any?) {
+        restart(using: nil)
+    }
+
+    @MainActor @IBAction func restartToUpdate(_ sender: Any?) {
+        if let staged = JatRelaunch.stagedBuild {
+            restart(using: staged)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Choose a staged Jat build"
+        panel.prompt = "Restart to Update"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.restart(using: url)
+        }
+    }
+
+    private func confirmRestart() -> Bool {
+        guard NSApp.windows.contains(where: { window in
+            (window.windowController as? BaseTerminalController)?.surfaceTree.contains(where: \.needsConfirmQuit) == true
+        }) else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Restart Jat with running programs?"
+        alert.informativeText = "Jat will restore your tabs and panes. Programs still running in them will stop."
+        alert.addButton(withTitle: "Restart")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @MainActor private func restart(using source: URL?) {
+        guard !restartingLocally, confirmRestart() else { return }
+        var prepared: URL?
+        do {
+            prepared = try source.map { try JatRelaunch.prepareUpdate(from: $0) }
+            try RestartWorkspace.save()
+            try JatRelaunch.schedule(using: prepared)
+            restartingLocally = true
+            NSApp.terminate(nil)
+        } catch {
+            if let prepared { try? FileManager.default.removeItem(at: prepared) }
+            RestartWorkspace.discard()
+            NSApp.presentError(error)
+        }
     }
 
     @IBAction func newWindow(_ sender: Any?) {

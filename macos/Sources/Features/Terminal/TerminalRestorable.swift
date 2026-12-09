@@ -105,6 +105,19 @@ final class TerminalRestorableState: TerminalRestorable {
     func encode(to encoder: any Encoder) throws {
         try internalState.encode(to: encoder)
     }
+
+    func makeController(_ ghostty: Ghostty.App) -> TerminalController {
+        let controller = TerminalController(ghostty, withSurfaceTree: surfaceTree)
+        if let tabColor { (controller.window as? TerminalWindow)?.tabColor = tabColor }
+        controller.titleOverride = titleOverride
+        controller.restoreFloatingPanes(internalState.floatingPanes ?? [:])
+        if let focusedSurface,
+           let surface = surfaceTree.first(where: { $0.id.uuidString == focusedSurface }),
+           controller.floatingPanes[surface.id]?.minimized != true {
+            controller.focusedSurface = surface
+        }
+        return controller
+    }
 }
 
 enum TerminalRestoreError: Error {
@@ -144,6 +157,10 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
             completionHandler(nil, nil)
             return
         }
+        if appDelegate.hasRestartWorkspace {
+            completionHandler(nil, nil)
+            return
+        }
 
         // Decode the state. If we can't decode the state, then we can't restore.
         guard let state = TerminalRestorableState(coder: state) else {
@@ -155,35 +172,14 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
         // can be found for events from libghostty. This uses the low-level
         // createWindow so that AppKit can place the window wherever it should
         // be.
-        let c = TerminalController.init(
-            appDelegate.ghostty,
-            withSurfaceTree: state.surfaceTree)
+        let c = state.makeController(appDelegate.ghostty)
         guard let window = c.window else {
             completionHandler(nil, TerminalRestoreError.windowDidNotLoad)
             return
         }
 
-        // Restore our tab color and avoid unnecessary `invalidateRestorableState` calls
-        if let tabColor = state.tabColor {
-            (window as? TerminalWindow)?.tabColor = tabColor
-        }
-
-        // Restore the tab title override
-        c.titleOverride = state.titleOverride
-
-        // Setup our restored state on the controller
-        // Find the focused surface in surfaceTree
-        if let focusedStr = state.focusedSurface {
-            var foundView: Ghostty.SurfaceView?
-            for view in c.surfaceTree where view.id.uuidString == focusedStr {
-                foundView = view
-                break
-            }
-
-            if let view = foundView {
-                c.focusedSurface = view
-                restoreFocus(to: view, inWindow: window)
-            }
+        if let view = c.focusedSurface {
+            restoreFocus(to: view, inWindow: window)
         }
 
         completionHandler(window, nil)

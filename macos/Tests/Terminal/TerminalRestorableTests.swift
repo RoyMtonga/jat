@@ -14,6 +14,33 @@ struct TerminalRestorableTests {
     }
 
     @MainActor
+    @Test func restartCheckpointPreservesFloatingPaneAndTabSelection() throws {
+        let (tree, left, right) = try SplitTreeTests.makeHorizontalSplit()
+        let panel = TerminalFloatingPane(frame: CGRect(x: 20, y: 40, width: 420, height: 310),
+                                         minimized: true, order: 2)
+        let state = TerminalRestorableState.InternalState(
+            focusedSurface: left.id.uuidString, surfaceTree: tree, effectiveFullscreenMode: nil,
+            tabColor: .green, titleOverride: "Work", floatingPanes: [right.id: panel]
+        )
+        let encoder = JSONEncoder()
+        let checkpoint = RestartWorkspace(schemaVersion: 1, savedAt: .now, groups: [
+            .init(frame: CGRect(x: 5, y: 10, width: 900, height: 600),
+                  tabs: [try encoder.encode(state), try encoder.encode(state)], selectedTab: 1),
+        ], focusedGroup: 0)
+        let decoder = JSONDecoder()
+        let reopened = try decoder.decode(RestartWorkspace.self, from: encoder.encode(checkpoint))
+        let group = try #require(reopened.groups.first)
+        let tab = try decoder.decode(TerminalRestorableState.InternalState<MockView>.self,
+                                     from: group.tabs[group.selectedTab])
+
+        #expect(reopened.focusedGroup == 0)
+        #expect(group.selectedTab == 1)
+        #expect(tab.titleOverride == "Work")
+        #expect(tab.focusedSurface == left.id.uuidString)
+        #expect(tab.floatingPanes?[right.id] == panel)
+    }
+
+    @MainActor
     @Test func quickTerminalRestorableFromV1() throws {
         /* v1
         let tree = try SplitTreeTests.makeHorizontalSplit()

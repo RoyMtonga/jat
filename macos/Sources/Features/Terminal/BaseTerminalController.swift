@@ -1015,6 +1015,15 @@ class BaseTerminalController: NSWindowController,
             && surfaceTree.filter { floatingPanes[$0.id] == nil }.count > 1
     }
 
+    func restoreFloatingPanes(_ saved: [UUID: TerminalFloatingPane]) {
+        var restored = saved.filter { id, _ in surfaceTree.contains { $0.id == id } }
+        if restored.count == surfaceTree.filter({ _ in true }).count, let first = surfaceTree.first {
+            restored.removeValue(forKey: first.id)
+        }
+        floatingPanes = restored
+        syncSurfaceTreeOcclusionState()
+    }
+
     private var nextFloatingOrder: Int {
         (floatingPanes.values.map(\.order).max() ?? 0) + 1
     }
