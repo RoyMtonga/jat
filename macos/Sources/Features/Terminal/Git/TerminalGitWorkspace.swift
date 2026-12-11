@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import os
 
 @MainActor
 final class TerminalGitWorkspace: ObservableObject {
@@ -78,8 +79,8 @@ final class TerminalGitWorkspace: ObservableObject {
     private var knownTabDirectories: Set<String>?
     private var discoveryTime: ContinuousClock.Instant?
     private var refreshTask: Task<Void, Never>?
+    private var refreshPending = false
     private var countsTask: Task<Void, Never>?
-    private var pendingCountsStatus: TerminalGit.Snapshot?
     private var contextTask: Task<Void, Never>?
     private var contextTime: ContinuousClock.Instant?
     private var graphTask: Task<Void, Never>?
@@ -169,6 +170,41 @@ final class TerminalGitWorkspace: ObservableObject {
         if !Task.isCancelled { await refresh(history: history) }
     }
 
+    func watchRepository(isVisible: @escaping @MainActor () -> Bool) async {
+        guard let root, !Task.isCancelled else { return }
+        let paths = try? await TerminalGit.run(background: true) {
+            var paths = Set([root])
+            for flag in ["--absolute-git-dir", "--git-common-dir"] {
+                let data = try TerminalGit.git(["rev-parse", "--path-format=absolute", flag], in: root)
+                let path = String(decoding: data, as: UTF8.self)
+                paths.insert(path.hasSuffix("\n") ? String(path.dropLast()) : path)
+            }
+            return paths.sorted()
+        }
+        guard self.root == root, !Task.isCancelled else { return }
+        let watcher = paths.flatMap(TerminalGitFileWatcher.init(paths:))
+        await withTaskGroup(of: Void.self) { group in
+            if let watcher {
+                let changes = watcher.changes
+                group.addTask { @MainActor [weak self] in
+                    for await _ in changes {
+                        guard let self, self.root == root, !Task.isCancelled else { return }
+                        guard isVisible() else { continue }
+                        self.contextTime = nil
+                        await self.refresh(history: self.wantsBranchHistory)
+                    }
+                }
+            }
+            let interval: Duration = watcher == nil ? .seconds(5) : .seconds(30)
+            while !Task.isCancelled, self.root == root {
+                do { try await Task.sleep(for: interval) } catch { break }
+                if isVisible() { await refresh(history: wantsBranchHistory) }
+            }
+            group.cancelAll()
+        }
+        withExtendedLifetime(watcher) {}
+    }
+
     func resolveRepository(_ path: String) async throws -> String? {
         if let cached = resolvedDirectories[path], cached.expires > .now { return cached.root }
         let root = try await TerminalGit.run { try TerminalGit.resolve(path) }
@@ -225,9 +261,9 @@ final class TerminalGitWorkspace: ObservableObject {
         statusVersion += 1
         refreshTask?.cancel()
         refreshTask = nil
+        refreshPending = false
         countsTask?.cancel()
         countsTask = nil
-        pendingCountsStatus = nil
         contextTask?.cancel()
         contextTask = nil
         graphTask?.cancel()
@@ -273,23 +309,31 @@ final class TerminalGitWorkspace: ObservableObject {
     func refresh(history: Bool) async {
         wantsBranchHistory = history
         guard let root, !busy else { return }
-        if let refreshTask { return await refreshTask.value }
+        if let refreshTask {
+            refreshPending = true
+            return await refreshTask.value
+        }
         statusVersion += 1
         let request = statusVersion
         let task = Task {
             defer { if statusVersion == request { refreshTask = nil } }
-            do {
-                let status = try await TerminalGit.run { try TerminalGit.status(root) }
-                guard statusVersion == request, !Task.isCancelled else { return }
-                if refreshError != nil { refreshError = nil }
-                updateSnapshot(status)
-                enrichStatus(status, in: root)
-            } catch is CancellationError {
-            } catch {
-                guard statusVersion == request else { return }
-                refreshError = error.localizedDescription
-                refreshContext(in: root)
-            }
+            repeat {
+                refreshPending = false
+                do {
+                    let status = try await TerminalGit.run { try TerminalGit.status(root) }
+                    guard statusVersion == request, !Task.isCancelled else { return }
+                    if refreshError != nil { refreshError = nil }
+                    updateSnapshot(status)
+                    JatPerformance.event("Git status visible")
+                    if !refreshPending { enrichStatus(status, in: root) }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard statusVersion == request else { return }
+                    refreshError = error.localizedDescription
+                    refreshContext(in: root)
+                }
+            } while refreshPending
         }
         refreshTask = task
         await task.value
@@ -310,17 +354,13 @@ final class TerminalGitWorkspace: ObservableObject {
     }
 
     private func refreshLineCounts(_ status: TerminalGit.Snapshot, in root: String) {
-        guard pendingCountsStatus != status else { return }
         countsTask?.cancel()
         countsTask = nil
-        pendingCountsStatus = nil
         guard status.changes.contains(where: { $0.status != "?" }) else { return }
-        pendingCountsStatus = status
         countsTask = Task {
             defer {
                 if !Task.isCancelled {
                     countsTask = nil
-                    pendingCountsStatus = nil
                 }
             }
             let counted = try? await TerminalGit.run(background: true) { try TerminalGit.withLineCounts(status, in: root) }
@@ -682,6 +722,7 @@ final class TerminalGitWorkspace: ObservableObject {
         let id = output.start(action: action, target: target, root: root, arguments: args)
         if remote { activeCredentialCommands.insert(id) }
         var updatedStatus: TerminalGit.Snapshot?
+        var branchSwitchRefresh: OSSignpostIntervalState?
         do {
             let (result, state, switchInterval) = try await TerminalGit.runWrite(in: root) { [weak self] in
                 try validate(root)
@@ -706,12 +747,16 @@ final class TerminalGitWorkspace: ObservableObject {
                                                      askPass: askPass)
                 let interval = action == "Switch Branch" && result.succeeded
                     ? TerminalGit.timing.beginInterval("Refresh after branch switch") : nil
-                return (result, try? TerminalGit.status(root), interval)
+                let state = interval == nil ? try? TerminalGit.status(root) : nil
+                return (result, state, interval)
             }
             output.finish(id, in: root, result: result)
             updatedStatus = state
             if self.root == root, let state { updateSnapshot(state) }
-            if let switchInterval { TerminalGit.timing.endInterval("Refresh after branch switch", switchInterval) }
+            branchSwitchRefresh = switchInterval
+            if self.root == root, switchInterval != nil {
+                updateSnapshot(.init(branch: target))
+            }
             if result.succeeded {
                 if action == "Switch Branch", self.root == root, case .change = inspector { inspect(nil) }
                 if let committedDraft {
@@ -738,10 +783,17 @@ final class TerminalGitWorkspace: ObservableObject {
         activeCredentialCommands.remove(id)
         if authentication?.commandID == id { authentication = nil }
         cachedRepositories.removeValue(forKey: root)
+        defer {
+            if let branchSwitchRefresh {
+                TerminalGit.timing.endInterval("Refresh after branch switch", branchSwitchRefresh)
+            }
+        }
         guard self.root == root else { return }
         contextTime = nil
         if let updatedStatus {
             enrichStatus(updatedStatus, in: root)
+        } else if branchSwitchRefresh != nil {
+            await refresh(history: wantsBranchHistory)
         } else {
             let history = wantsBranchHistory
             Task { await refresh(history: history) }

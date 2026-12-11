@@ -131,7 +131,7 @@ struct TerminalGitFeedback: View {
         .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Git notification")
-        .frame(maxWidth: 620, alignment: .leading)
+        .frame(maxWidth: 620)
     }
 
     private var outputButton: some View {

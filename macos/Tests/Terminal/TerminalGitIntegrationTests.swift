@@ -121,6 +121,11 @@ import Testing
     await workspace.switchBranch("review")
     #expect(workspace.snapshot.branch == "review")
     #expect(!workspace.busy)
+    let switchedDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while workspace.branchCommits.isEmpty, ContinuousClock.now < switchedDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(workspace.branchCommits.count == 1)
     await workspace.follow(second.path, pinned: nil)
     await workspace.refresh(history: true)
     #expect(workspace.snapshot.branch == "other")
@@ -128,6 +133,33 @@ import Testing
     await workspace.follow(first.path, pinned: nil)
     #expect(workspace.snapshot.branch == "review")
     #expect(workspace.branchCommits.count == 1)
+}
+
+@Test func gitFileWatcherDeliversChangesOutsideTheWorktree() async throws {
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let worktree = temporary.appendingPathComponent("worktree")
+    let metadata = temporary.appendingPathComponent("metadata")
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+    let watcher = try #require(TerminalGitFileWatcher(paths: [worktree.path, metadata.path]))
+    let changes = watcher.changes
+    try Data("new ref".utf8).write(to: metadata.appendingPathComponent("ref"), options: .atomic)
+    let received = await withTaskGroup(of: Bool.self) { group in
+        group.addTask {
+            for await _ in changes { return true }
+            return false
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(4))
+            return false
+        }
+        let first = await group.next() ?? false
+        group.cancelAll()
+        return first
+    }
+    #expect(received)
+    withExtendedLifetime(watcher) {}
 }
 
 @Test func gitCommitDetailsAndReview() throws {

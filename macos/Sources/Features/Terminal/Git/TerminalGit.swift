@@ -208,6 +208,8 @@ enum TerminalGit {
         timeout: Double = 60, outputLimit: Int = Self.outputLimit, askPass: TerminalGitAskPass? = nil,
         input: FileHandle? = nil
     ) throws -> CommandResult {
+        let interval = JatPerformance.begin("Git subprocess")
+        defer { JatPerformance.end("Git subprocess", interval) }
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else {
             throw Failure(message: "Git is unavailable. Install Apple’s Command Line Tools to use Jat Git.")
         }
@@ -449,6 +451,8 @@ enum TerminalGit {
     }
 
     static func status(_ path: String) throws -> Snapshot {
+        let interval = JatPerformance.begin("Git status")
+        defer { JatPerformance.end("Git status", interval) }
         var result = try parseStatus(git(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], in: path))
         result.operation = try operationState(in: path)
         return result

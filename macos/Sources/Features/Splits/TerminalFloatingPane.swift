@@ -151,7 +151,10 @@ struct TerminalMinimizedPaneBar: View {
         .accessibilityLabel("Minimized panes")
         .task(id: surfaces.map(\.id)) {
             while !Task.isCancelled {
-                let snapshot = await TerminalTabActivity.shared.snapshot()
+                let terminals = Set(surfaces.compactMap { $0.surfaceModel?.ttyName?.split(separator: "/").last.map(String.init) })
+                let snapshot = await TerminalTabActivity.shared.snapshot(
+                    terminals: TerminalController.activityTerminals.union(terminals)
+                )
                 guard !Task.isCancelled else { return }
                 var updated: [UUID: TerminalTabActivity.Tool] = [:]
                 for surface in surfaces {
@@ -161,7 +164,7 @@ struct TerminalMinimizedPaneBar: View {
                     }
                 }
                 if updated != tools { tools = updated }
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
         }
     }

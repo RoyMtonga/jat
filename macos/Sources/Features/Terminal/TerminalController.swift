@@ -170,6 +170,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
     override func surfaceTreeDidChange(from: SplitTree<Ghostty.SurfaceView>, to: SplitTree<Ghostty.SurfaceView>) {
         super.surfaceTreeDidChange(from: from, to: to)
+        if let window { NotificationCenter.default.post(name: Self.sidebarSnapshotDidChange, object: window) }
 
         // Whenever our surface tree changes in any way (new split, close split, etc.)
         // we want to invalidate our state.
@@ -213,6 +214,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         return NSApplication.shared.windows.compactMap {
             $0.windowController as? TerminalController
         }
+    }
+
+    static var activityTerminals: Set<String> {
+        Set(all.flatMap { terminal in
+            terminal.surfaceTree.compactMap { surface in
+                surface.surfaceModel?.ttyName?.split(separator: "/").last.map(String.init)
+            }
+        })
     }
 
     // Keep track of the last point that our window was launched at so that new
@@ -1283,6 +1292,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     override func windowDidBecomeKey(_ notification: Notification) {
+        JatPerformance.event("Terminal window focused")
         super.windowDidBecomeKey(notification)
         self.relabelTabs()
         self.fixTabBar()
@@ -1727,6 +1737,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
     override func focusedSurfaceDidChange(to: Ghostty.SurfaceView?) {
         super.focusedSurfaceDidChange(to: to)
+        JatPerformance.event("Terminal pane focused")
+        if let window { NotificationCenter.default.post(name: Self.sidebarSnapshotDidChange, object: window) }
 
         // We always cancel our event listener
         surfaceAppearanceCancellables.removeAll()
@@ -2058,6 +2070,8 @@ private struct VerticalTabLayout<Content: View>: View {
         let selected: Bool
         let terminals: Set<String>
         let focusedTerminal: String?
+        let directory: String?
+        let hasCustomTitle: Bool
     }
 
     weak var controller: TerminalController?
@@ -2070,6 +2084,7 @@ private struct VerticalTabLayout<Content: View>: View {
     @State private var shown = VerticalTabPreferences.isVisible
     @State private var tabs: [Tab] = []
     @State private var tabActivity = TerminalTabActivity.Snapshot()
+    @State private var serverRepositoryNames: [String: String] = [:]
     @State private var hoveredTab: Tab.ID?
     @State private var nativeFullscreen = false
     @StateObject private var git = TerminalGitWorkspace()
@@ -2110,6 +2125,26 @@ private struct VerticalTabLayout<Content: View>: View {
         visible && !gitMode ? Set(tabs.flatMap(\.terminals)) : []
     }
 
+    private var activityTitles: [String: String] {
+        guard !visibleTabTerminals.isEmpty else { return [:] }
+        return Dictionary(tabs.flatMap { tab in tab.terminals.map { ($0, tab.title) } },
+                          uniquingKeysWith: { _, latest in latest })
+    }
+
+    private var serverDirectories: Set<String> {
+        guard visible && !gitMode else { return [] }
+        return Set(tabs.compactMap { serverDirectory(for: $0) })
+    }
+
+    private func serverDirectory(for tab: Tab) -> String? {
+        guard !tab.hasCustomTitle, let terminal = tab.focusedTerminal,
+              let addresses = tabActivity.addresses[terminal], !addresses.isEmpty else { return nil }
+        switch tabActivity.foregroundTools[terminal]?.tool {
+        case .codex, .claude: return nil
+        default: return tab.directory
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if nativeFullscreen, let controller {
@@ -2117,26 +2152,49 @@ private struct VerticalTabLayout<Content: View>: View {
             }
             terminalLayout
         }
+        .overlay(alignment: .bottom) {
+            TerminalGitFeedback(model: git, history: $gitHistory,
+                                visible: gitRequest.active && !git.showingOutput && git.authentication == nil,
+                                openTerminal: openGitTerminal, requestPublish: requestPublish)
+                .padding(12)
+        }
         .onAppear {
             updateNativeFullscreen(controller?.window?.styleMask.contains(.fullScreen) == true)
             refresh()
         }
-        .task(id: visibleTabTerminals) {
-            let terminals = visibleTabTerminals
-            guard !terminals.isEmpty else {
+        .task(id: activityTitles) {
+            guard !activityTitles.isEmpty else {
                 tabActivity = .init()
                 return
             }
+            var urgent = true
             while !Task.isCancelled {
-                let activity = await TerminalTabActivity.shared.snapshot()
-                guard !Task.isCancelled, terminals == visibleTabTerminals else { return }
-                let matching = TerminalTabActivity.Snapshot(
-                    addresses: activity.addresses.filter { terminals.contains($0.key) },
-                    foregroundTools: activity.foregroundTools.filter { terminals.contains($0.key) }
-                )
-                if tabActivity != matching { tabActivity = matching }
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                if controller?.window?.isVisible == true, !NSApp.isHidden {
+                    let terminals = visibleTabTerminals
+                    let activity = await TerminalTabActivity.shared.snapshot(
+                        terminals: TerminalController.activityTerminals.union(terminals), urgent: urgent
+                    )
+                    guard !Task.isCancelled, terminals == visibleTabTerminals else { return }
+                    let matching = TerminalTabActivity.Snapshot(
+                        addresses: activity.addresses.filter { terminals.contains($0.key) },
+                        foregroundTools: activity.foregroundTools.filter { terminals.contains($0.key) }
+                    )
+                    if tabActivity != matching { tabActivity = matching }
+                    urgent = false
+                }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
+        }
+        .task(id: serverDirectories) {
+            let directories = serverDirectories
+            var names = serverRepositoryNames.filter { directories.contains($0.key) }
+            for directory in directories where names[directory] == nil {
+                guard !Task.isCancelled else { return }
+                if let root = try? await git.resolveRepository(directory) {
+                    names[directory] = URL(fileURLWithPath: root).lastPathComponent
+                }
+            }
+            if !Task.isCancelled { serverRepositoryNames = names }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
             guard let window = controller?.window, notification.object as? NSWindow === window else { return }
@@ -2149,16 +2207,22 @@ private struct VerticalTabLayout<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
             guard let window = controller?.window, notification.object as? NSWindow === window else { return }
             refresh()
+            if gitRequest.active { Task { await git.refresh(history: gitHistory) } }
         }
+        .onReceive(NotificationCenter.default.publisher(for: TerminalController.sidebarSnapshotDidChange)
+            .filter { notification in
+                guard let window = notification.object as? NSWindow else { return false }
+                return windows.contains { $0 === window }
+            }
+            .throttle(for: .milliseconds(16), scheduler: RunLoop.main, latest: true)) { _ in
+                if controller?.window?.isVisible == true { refresh() }
+            }
         .task(id: gitRequest) {
             let request = gitRequest
             guard request.active else { return }
             await git.open(request.directory, pinned: request.pinned, history: gitHistory)
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                if controller?.window?.isVisible == true {
-                    await git.refresh(history: gitHistory)
-                }
+            await git.watchRepository {
+                controller?.window?.isVisible == true
             }
         }
         .task(id: gitRequest.active) {
@@ -2169,7 +2233,7 @@ private struct VerticalTabLayout<Content: View>: View {
                     })
                     await git.discoverRepositories(directories)
                 }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -2232,12 +2296,6 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .bottomLeading) {
-                TerminalGitFeedback(model: git, history: $gitHistory,
-                                    visible: gitRequest.active && !git.showingOutput && git.authentication == nil,
-                                    openTerminal: openGitTerminal, requestPublish: requestPublish)
-                    .padding(12)
-            }
             .confirmationDialog("Publish branch to remote", isPresented: $confirmingPublish,
                                 titleVisibility: .visible, presenting: publishingRoot) { root in
                 ForEach(git.context?.remotes ?? [], id: \.self) { remote in
@@ -2334,15 +2392,15 @@ private struct VerticalTabLayout<Content: View>: View {
         .padding(.bottom, 8)
         .frame(width: sidebarWidth)
         // AppKit doesn't send a single notification covering tab groups, title changes, and reorder.
-        .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in
-            if controller?.window?.isVisible == true { refresh() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            if (visible || nativeFullscreen), controller?.window?.isVisible == true, !NSApp.isHidden { refresh() }
         }
     }
 
     private var sidebarModeSwitcher: some View {
-        let segments = HStack(spacing: 2) {
-            sidebarModeButton("Tabs", icon: "terminal", git: false)
-            sidebarModeButton("Git", icon: "arrow.triangle.branch", git: true)
+        let tabs = HStack(spacing: 2) {
+            sidebarModeTab("Tabs", icon: "terminal", git: false)
+            sidebarModeTab("Git", icon: "arrow.triangle.branch", git: true)
         }
         .padding(3)
         .accessibilityElement(children: .contain)
@@ -2350,35 +2408,30 @@ private struct VerticalTabLayout<Content: View>: View {
 
         return Group {
             if #available(macOS 26.0, *) {
-                segments.glassEffect(.regular, in: Capsule())
+                tabs.glassEffect(.regular, in: Capsule())
             } else {
-                segments
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(.primary.opacity(0.12))
-                            .allowsHitTesting(false)
-                    }
+                tabs.background(.regularMaterial, in: Capsule())
             }
         }
+        .fixedSize()
     }
 
-    private func sidebarModeButton(_ title: String, icon: String, git: Bool) -> some View {
+    private func sidebarModeTab(_ title: LocalizedStringKey, icon: String, git: Bool) -> some View {
         let selected = gitMode == git
         return Button {
             gitMode = git
         } label: {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .frame(width: 34, height: 26)
+                .frame(width: 42, height: 24)
                 .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
+        .accessibilityLabel(Text(title))
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(title)
+        .help(Text(title))
     }
 
     private var resizeHandle: some View {
@@ -2423,12 +2476,14 @@ private struct VerticalTabLayout<Content: View>: View {
         let hovered = hoveredTab == tab.id
         let addresses = Set(tab.terminals.flatMap { tabActivity.addresses[$0] ?? [] }).sorted()
         let tool = tab.focusedTerminal.flatMap { tabActivity.foregroundTools[$0] }
-        let details = [tab.title, tool?.displayName, addresses.isEmpty ? nil : addresses.joined(separator: "\n")]
+        let title = serverDirectory(for: tab).flatMap { serverRepositoryNames[$0] } ?? tab.title
+        let details = [title, title == tab.title ? nil : tab.title, tool?.displayName,
+                       addresses.isEmpty ? nil : addresses.joined(separator: "\n")]
             .compactMap { $0 }.joined(separator: "\n")
         return Button { select(tab) } label: {
             HStack(spacing: 7) {
                 TerminalToolIcon(tool: tool?.tool)
-                Text(tab.title)
+                Text(title)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -2442,7 +2497,7 @@ private struct VerticalTabLayout<Content: View>: View {
             tabRowBackground(selected: tab.selected, hovered: hovered)
                 .allowsHitTesting(false)
         }
-        .accessibilityLabel(tab.title)
+        .accessibilityLabel(title)
         .accessibilityValue(
             [tool?.displayName.map { "\($0) running" },
              addresses.isEmpty ? nil : "Listening at \(addresses.joined(separator: ", "))"]
@@ -2463,7 +2518,7 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 5)
-                .accessibilityLabel("Close \(tab.title)")
+                .accessibilityLabel("Close \(title)")
                 .help("Close Tab")
             } else if !addresses.isEmpty {
                 Circle()
@@ -2504,6 +2559,8 @@ private struct VerticalTabLayout<Content: View>: View {
 
     @discardableResult
     private func select(_ tab: Tab) -> TerminalController? {
+        let interval = JatPerformance.begin("Select terminal tab")
+        defer { JatPerformance.end("Select terminal tab", interval) }
         guard let window = windows.first(where: { ObjectIdentifier($0) == tab.id }) else { return nil }
         let target = controller?.selectVerticalTab(window)
         refresh()
@@ -2524,10 +2581,12 @@ private struct VerticalTabLayout<Content: View>: View {
                 surface.surfaceModel?.ttyName?.split(separator: "/").last.map(String.init)
             }
             let terminals = terminal?.surfaceTree.compactMap { ttyName($0) } ?? []
-            let focusedTerminal = terminal?.focusedSurface.flatMap { ttyName($0) } ?? terminals.first
+            let focusedSurface = terminal?.focusedSurface ?? terminal?.surfaceTree.first
+            let focusedTerminal = focusedSurface.flatMap { ttyName($0) } ?? terminals.first
             return Tab(id: ObjectIdentifier(window), title: window.title.isEmpty ? "Terminal" : window.title,
                        selected: window === selected, terminals: Set(terminals),
-                       focusedTerminal: focusedTerminal)
+                       focusedTerminal: focusedTerminal, directory: focusedSurface?.pwd,
+                       hasCustomTitle: terminal?.titleOverride != nil || focusedSurface?.titleOverride != nil)
         }
         if tabs != snapshot { tabs = snapshot }
     }

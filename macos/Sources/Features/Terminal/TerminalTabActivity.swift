@@ -81,24 +81,35 @@ actor TerminalTabActivity {
     private var lastProcessScan: ContinuousClock.Instant?
     private var listeningPIDs: Set<Int> = []
     private var lastListenerScan: ContinuousClock.Instant?
+    private var monitoredTerminals: Set<String> = []
 
-    func snapshot() -> Snapshot {
+    func snapshot(terminals: Set<String>, urgent: Bool = false) -> Snapshot {
+        guard !terminals.isEmpty else { return .init() }
         let now = ContinuousClock.now
-        if let lastProcessScan, now - lastProcessScan < .milliseconds(800) {
+        let processInterval: Duration = urgent ? .milliseconds(350) : .seconds(3)
+        if terminals == monitoredTerminals, let lastProcessScan, now - lastProcessScan < processInterval {
             return cached
         }
+        if terminals != monitoredTerminals {
+            monitoredTerminals = terminals
+            lastListenerScan = nil
+        }
         lastProcessScan = now
+        JatPerformance.event("Scan terminal processes")
         guard let listing = output("/bin/ps", ["-axww", "-o", "pid=,ppid=,pgid=,tpgid=,tty=,comm="]) else {
             cached.foregroundTools = [:]
             return cached
         }
         let processes = Self.parseProcesses(listing)
-        if lastListenerScan.map({ now - $0 >= .seconds(3) }) ?? true {
-            (cached.addresses, listeningPIDs) = listeners(in: processes)
+        let listenerInterval: Duration = urgent ? .seconds(1) : .seconds(6)
+        if lastListenerScan.map({ now - $0 >= listenerInterval }) ?? true {
+            JatPerformance.event("Scan terminal listeners")
+            (cached.addresses, listeningPIDs) = listeners(in: processes, terminals: terminals)
             lastListenerScan = now
         }
         cached.foregroundTools = Self.foregroundTools(
-            in: processes, listeningPIDs: listeningPIDs, executablePath: executablePath, arguments: arguments
+            in: processes.filter { $0.tty.map(terminals.contains) == true },
+            listeningPIDs: listeningPIDs, executablePath: executablePath, arguments: arguments
         )
         return cached
     }
@@ -235,21 +246,29 @@ actor TerminalTabActivity {
             .prefix(min(count, 3)).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    private func listeners(in processes: [ProcessEntry]) -> ([String: [String]], Set<Int>) {
-        let sockets = output("/usr/sbin/lsof", [
-            "-nP", "-a", "-u", NSUserName(), "-iTCP", "-sTCP:LISTEN", "-Fpn"
-        ]) ?? ""
+    private func listeners(
+        in processes: [ProcessEntry], terminals: Set<String>
+    ) -> ([String: [String]], Set<Int>) {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
 
         func terminal(for pid: Int) -> String? {
             var pid = pid
             var visited = Set<Int>()
             while visited.insert(pid).inserted, let process = byPID[pid] {
-                if let tty = process.tty { return tty }
+                if let tty = process.tty { return terminals.contains(tty) ? tty : nil }
                 pid = process.parent
             }
             return nil
         }
+
+        let owners = Dictionary(uniqueKeysWithValues: byPID.keys.compactMap { pid in
+            terminal(for: pid).map { (pid, $0) }
+        })
+        guard !owners.isEmpty else { return ([:], []) }
+        let pids = owners.keys.map(String.init).joined(separator: ",")
+        let sockets = output("/usr/sbin/lsof", [
+            "-nP", "-a", "-p", pids, "-iTCP", "-sTCP:LISTEN", "-Fpn"
+        ]) ?? ""
 
         var addresses: [String: Set<String>] = [:]
         var listeningPIDs: Set<Int> = []
@@ -258,7 +277,7 @@ actor TerminalTabActivity {
         for field in sockets.split(separator: "\n") {
             if field.first == "p" {
                 pid = Int(field.dropFirst())
-                tty = pid.flatMap(terminal(for:))
+                tty = pid.flatMap { owners[$0] }
             } else if field.first == "n", let tty {
                 if let pid { listeningPIDs.insert(pid) }
                 let endpoint = String(field.dropFirst())

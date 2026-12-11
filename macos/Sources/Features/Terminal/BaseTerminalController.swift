@@ -32,6 +32,7 @@ class BaseTerminalController: NSWindowController,
                               TerminalViewModel,
                               ClipboardConfirmationViewDelegate,
                               FullscreenDelegate {
+    static let sidebarSnapshotDidChange = Notification.Name("dev.royy.jat.sidebarSnapshotDidChange")
     /// Weak surface-to-controller ownership independent of AppKit's transient
     /// view and window attachment state.
     private static let surfaceControllers =
@@ -952,6 +953,12 @@ class BaseTerminalController: NSWindowController,
 
     private func applyTitleToWindow() {
         guard let window else { return }
+        let previous = window.title
+        defer {
+            if window.title != previous {
+                NotificationCenter.default.post(name: Self.sidebarSnapshotDidChange, object: window)
+            }
+        }
 
         if let titleOverride {
             window.title = computeTitle(
@@ -965,6 +972,7 @@ class BaseTerminalController: NSWindowController,
 
     func pwdDidChange(to: URL?) {
         guard let window else { return }
+        NotificationCenter.default.post(name: Self.sidebarSnapshotDidChange, object: window)
 
         if derivedConfig.macosTitlebarProxyIcon == .visible {
             // Use the 'to' URL directly
