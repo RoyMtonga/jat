@@ -2,6 +2,14 @@ import AppKit
 import Cocoa
 import GhosttyKit
 
+JatPerformance.event("Process started")
+
+// A noninteractive launcher can disable its own colors. Fresh terminal
+// sessions should get their color settings from the shell inside Jat.
+if ProcessInfo.processInfo.environment["TERM"] == "dumb" {
+    unsetenv("NO_COLOR")
+}
+
 // Initialize Ghostty global state. We do this once right away because the
 // CLI APIs require it and it lets us ensure it is done immediately for the
 // rest of the app.

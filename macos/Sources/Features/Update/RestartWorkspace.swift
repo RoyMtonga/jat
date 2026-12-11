@@ -69,32 +69,84 @@ struct RestartWorkspace: Codable {
     @MainActor
     func restore(using ghostty: Ghostty.App) {
         let decoder = JSONDecoder()
-        var restoredGroups: [Int: TerminalController] = [:]
-        for (groupIndex, group) in groups.enumerated() {
-            var prior: NSWindow?
-            var selected: TerminalController?
-            for (index, encoded) in group.tabs.enumerated() {
-                guard let state = try? decoder.decode(TerminalRestorableState.self, from: encoded),
-                      !state.surfaceTree.isEmpty else { continue }
-                let controller = state.makeController(ghostty)
-                guard let window = controller.window else { continue }
-                window.setFrame(group.frame, display: false)
-                let tabbed = prior?.addTabbedWindowSafely(window, ordered: .above) ?? false
-                if !tabbed { controller.showWindow(nil) }
-                prior = window
-                if selected == nil || index == group.selectedTab { selected = controller }
+        let selectedGroup = focusedGroup ?? groups.indices.last
+        let restoreOrder = groups.indices.sorted {
+            if $0 == selectedGroup { return $1 != selectedGroup }
+            if $1 == selectedGroup { return false }
+            return $0 < $1
+        }
+
+        func restoreTab(_ group: Group, at index: Int) -> (TerminalController, NSWindow)? {
+            guard let state = try? decoder.decode(TerminalRestorableState.self, from: group.tabs[index]),
+                  !state.surfaceTree.isEmpty else { return nil }
+            let controller = state.makeController(ghostty)
+            guard let window = controller.window else { return nil }
+            window.setFrame(group.frame, display: false)
+            return (controller, window)
+        }
+
+        func restoreSelectedTab(_ group: Group) -> (Int, TerminalController, NSWindow)? {
+            for index in [group.selectedTab] + group.tabs.indices.filter({ $0 != group.selectedTab }) {
+                if let (controller, window) = restoreTab(group, at: index) {
+                    return (index, controller, window)
+                }
             }
-            if let selected, let window = selected.window {
-                window.tabGroup?.selectedWindow = window
-                window.orderFront(nil)
-                restoredGroups[groupIndex] = selected
+            return nil
+        }
+
+        var initial: (group: Int, tab: Int, controller: TerminalController, window: NSWindow)?
+        for index in restoreOrder {
+            if let (tab, controller, window) = restoreSelectedTab(groups[index]) {
+                initial = (index, tab, controller, window)
+                break
             }
         }
-        let focused = focusedGroup.flatMap { restoredGroups[$0] } ?? restoredGroups[groups.indices.last ?? 0]
-        focused?.window?.makeKeyAndOrderFront(nil)
-        if let focused, let surface = focused.focusedSurface ?? focused.surfaceTree.first {
+        guard let initial else {
+            Self.discard()
+            return
+        }
+        initial.controller.showWindow(nil)
+        initial.window.makeKeyAndOrderFront(nil)
+        JatPerformance.event("Selected restart tab restored")
+        if let surface = initial.controller.focusedSurface ?? initial.controller.surfaceTree.first {
             Ghostty.moveFocus(to: surface)
         }
-        Self.discard()
+
+        Task { @MainActor in
+            for index in restoreOrder {
+                try? await Task.sleep(for: .milliseconds(16))
+                let group = groups[index]
+                let selected: Int
+                let anchor: NSWindow
+                if index == initial.group {
+                    selected = initial.tab
+                    anchor = initial.window
+                } else {
+                    guard let (tab, _, window) = restoreSelectedTab(group) else { continue }
+                    selected = tab
+                    anchor = window
+                    anchor.orderBack(nil)
+                }
+
+                var last = anchor
+                for offset in group.tabs.indices where offset != selected {
+                    guard anchor.isVisible || anchor.tabGroup?.windows.contains(where: { $0.isVisible }) == true
+                    else { break }
+                    guard let (_, window) = restoreTab(group, at: offset) else { continue }
+                    let current = anchor.tabGroup?.selectedWindow ?? anchor
+                    let beforeAnchor = offset < selected
+                    let neighbor = beforeAnchor ? anchor : last
+                    if neighbor.addTabbedWindowSafely(window, ordered: beforeAnchor ? .below : .above) {
+                        anchor.tabGroup?.selectedWindow = current
+                        if !beforeAnchor { last = window }
+                    } else {
+                        window.orderBack(nil)
+                    }
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            JatPerformance.event("Restart workspace restored")
+            if Self.pending()?.savedAt == savedAt { Self.discard() }
+        }
     }
 }

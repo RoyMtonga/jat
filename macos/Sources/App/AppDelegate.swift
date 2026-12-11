@@ -188,6 +188,7 @@ class AppDelegate: NSObject,
 
     private var restartWorkspace: RestartWorkspace?
     private var restartingLocally = false
+    private var preparingLocalUpdate = false
     private(set) var hasRestartWorkspace = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -219,6 +220,7 @@ class AppDelegate: NSObject,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        JatRelaunch.archivePreviousBuilds()
         // System settings overrides
         UserDefaults.ghostty.register(defaults: [
             // Disable this so that repeated key events make it through to our terminal views.
@@ -1028,10 +1030,27 @@ class AppDelegate: NSObject,
     }
 
     @MainActor @IBAction func restartToUpdate(_ sender: Any?) {
-        if let staged = JatRelaunch.stagedBuild {
-            restart(using: staged)
-            return
+        guard !preparingLocalUpdate, !restartingLocally else { return }
+        preparingLocalUpdate = true
+        Task {
+            let staged = await Task.detached(priority: .userInitiated) { JatRelaunch.stagedBuild }.value
+            preparingLocalUpdate = false
+            if let staged {
+                restart(using: staged)
+            } else {
+                chooseUpdateBuild()
+            }
         }
+    }
+
+    @MainActor private func chooseUpdateBuild() {
+        let alert = NSAlert()
+        alert.messageText = "No New Local Build"
+        alert.informativeText = "Build a staged update or choose a signed Jat build to install."
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Choose Build…")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
         let panel = NSOpenPanel()
         panel.title = "Choose a staged Jat build"
         panel.prompt = "Restart to Update"
@@ -1055,10 +1074,31 @@ class AppDelegate: NSObject,
     }
 
     @MainActor private func restart(using source: URL?) {
-        guard !restartingLocally, confirmRestart() else { return }
-        var prepared: URL?
+        guard !restartingLocally, !preparingLocalUpdate else { return }
+        guard let source else {
+            finishRestart(using: nil)
+            return
+        }
+        preparingLocalUpdate = true
+        Task {
+            defer { preparingLocalUpdate = false }
+            do {
+                let prepared = try await Task.detached(priority: .userInitiated) {
+                    try JatRelaunch.prepareUpdate(from: source)
+                }.value
+                finishRestart(using: prepared)
+            } catch {
+                NSApp.presentError(error)
+            }
+        }
+    }
+
+    @MainActor private func finishRestart(using prepared: URL?) {
+        guard confirmRestart() else {
+            if let prepared { try? FileManager.default.removeItem(at: prepared) }
+            return
+        }
         do {
-            prepared = try source.map { try JatRelaunch.prepareUpdate(from: $0) }
             try RestartWorkspace.save()
             try JatRelaunch.schedule(using: prepared)
             restartingLocally = true

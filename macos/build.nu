@@ -14,7 +14,7 @@ def main [
         if $configuration != "ReleaseLocal" or $action != "build" {
             error make {msg: "--stage-update requires --configuration ReleaseLocal and --action build"}
         }
-        $env.FILE_PWD | path join "build" "Staged"
+        $env.FILE_PWD | path join "build" "Updates"
     } else {
         $env.FILE_PWD | path join "build"
     }

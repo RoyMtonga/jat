@@ -10,7 +10,7 @@ For a local update, build into the staging directory while Jat is open:
 macos/build.nu --configuration ReleaseLocal --stage-update
 ```
 
-Then choose **Jat → Restart to Update…**. Jat finds the staged bundle next to a local ReleaseLocal build, or lets you choose a separate signed Jat bundle. It keeps the previous bundle beside the installed app in a hidden `.Jat-previous-….app` folder.
+Then choose **Jat → Restart to Update…**. Local ReleaseLocal installations look for a new bundle in `macos/build/Updates/ReleaseLocal`. If none is available, choose **Choose Build…** to install a separate signed Jat bundle. Jat saves the previous build next to the installed app in a hidden `.Jat-previous-….backup` folder. To recover it, copy the backup, rename `ArchivedContents` inside the copy to `Contents`, then give the copy an `.app` extension.
 
 Release builds can enable **Check for Updates** by setting the Xcode build settings `JAT_UPDATE_FEED_URL` to a Jat HTTPS appcast and `JAT_UPDATE_PUBLIC_ED_KEY` to the corresponding Sparkle public key. Keep the private signing key in the release signing environment.
 
