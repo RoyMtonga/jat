@@ -1,7 +1,7 @@
 import Foundation
 
 struct TerminalGitPatch {
-    struct Line {
+    struct Line: Equatable {
         enum Kind { case context, addition, deletion, note }
         let kind: Kind
         let old: Int?

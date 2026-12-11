@@ -9,7 +9,7 @@ import TreeSitterTSX
 
 enum TerminalGitSyntax {
     enum Kind { case keyword, string, comment, number, type, function }
-    struct Token {
+    struct Token: Equatable {
         let range: Range<Int>
         let kind: Kind
     }

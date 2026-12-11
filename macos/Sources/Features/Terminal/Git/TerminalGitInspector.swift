@@ -247,17 +247,28 @@ struct TerminalGitInspector: View {
                     Divider()
 
                     if let details = model.details {
-                        HStack(spacing: 8) {
-                            Text("\(details.files.count) Changed Files").font(.headline)
-                            Image(systemName: "list.bullet.indent")
-                                .foregroundStyle(Color.accentColor)
-                            Spacer()
-                            TerminalGitDiffCounts(
-                                additions: details.files.compactMap(\.additions).reduce(0, +),
-                                deletions: details.files.compactMap(\.deletions).reduce(0, +)
-                            )
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Label {
+                                    Text("\(details.files.count) Changed Files")
+                                        .lineLimit(2)
+                                } icon: {
+                                    Image(systemName: "list.bullet.indent")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.headline)
+                                .accessibilityAddTraits(.isHeader)
+                                Spacer(minLength: 0)
+                                TerminalGitDiffCounts(
+                                    additions: details.files.compactMap(\.additions).reduce(0, +),
+                                    deletions: details.files.compactMap(\.deletions).reduce(0, +)
+                                )
+                            }
+                            fileTree(GitFileNode.tree(details.files), commit: commit)
                         }
-                        fileTree(GitFileNode.tree(details.files), commit: commit)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     } else if let error = model.detailsError {
                         GitInlineRetry(message: "Couldn’t load commit details.", details: error) {
                             model.selectGraphCommit(commit)
@@ -368,7 +379,7 @@ struct TerminalGitInspector: View {
             ForEach(0..<depth, id: \.self) { _ in
                 Color.primary.opacity(0.12)
                     .frame(width: 1, height: 28)
-                    .frame(width: 14)
+                    .frame(width: 12)
             }
         }
     }

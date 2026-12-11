@@ -185,30 +185,9 @@ struct TerminalGitDiffView: View {
                     Text(note).font(.caption.monospaced()).foregroundStyle(.secondary)
                         .textSelection(.enabled).padding(8)
                 }
-                ForEach(file.hunks.indices, id: \.self) { index in
-                    let hunk = file.hunks[index]
-                    Text(hunk.header)
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.04))
-                        .help(hunk.header)
-                    let rows = hunk.splitRows
-                    if split {
-                        HStack(spacing: 0) {
-                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .old, position: splitScroll)
-                                .frame(maxWidth: .infinity)
-                            Divider()
-                            TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .new, position: splitScroll)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .frame(height: CGFloat(rows.count) * TerminalGitDiffText.lineHeight)
-                    } else {
-                        TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .unified, position: unifiedScroll)
-                            .frame(height: CGFloat(hunk.lines.count) * TerminalGitDiffText.lineHeight)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(file.hunks.indices, id: \.self) { index in
+                        hunkSection(file.hunks[index])
                     }
                 }
             }
@@ -219,6 +198,34 @@ struct TerminalGitDiffView: View {
                 .allowsHitTesting(false)
         }
     }
+
+    private func hunkSection(_ hunk: TerminalGitPatch.Hunk) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(hunk.header)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04))
+                .help(hunk.header)
+            let rows = hunk.splitRows
+            if split {
+                HStack(spacing: 0) {
+                    TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .old, position: splitScroll)
+                        .frame(maxWidth: .infinity)
+                    Divider()
+                    TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .new, position: splitScroll)
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(height: CGFloat(rows.count) * TerminalGitDiffText.lineHeight)
+            } else {
+                TerminalGitDiffText(rows: rows, lines: hunk.lines, side: .unified, position: unifiedScroll)
+                    .frame(height: CGFloat(hunk.lines.count) * TerminalGitDiffText.lineHeight)
+            }
+        }
+    }
 }
 
 private struct TerminalGitDiffText: NSViewRepresentable {
@@ -227,6 +234,7 @@ private struct TerminalGitDiffText: NSViewRepresentable {
     let lines: [TerminalGitPatch.Line]
     let side: Side
     let position: DiffHorizontalPosition
+    @Environment(\.colorScheme) private var colorScheme
     static let lineHeight: CGFloat = 19
 
     func makeNSView(context: Context) -> DiffRowBackground {
@@ -260,6 +268,12 @@ private struct TerminalGitDiffText: NSViewRepresentable {
     func updateNSView(_ pane: DiffRowBackground, context: Context) {
         let scroll = pane.scroll
         guard let text = scroll.documentView as? NSTextView else { return }
+        let input = DiffRowBackground.RenderInput(lines: lines, side: side,
+                                                  position: ObjectIdentifier(position), colorScheme: colorScheme)
+        guard pane.renderInput != input else { return }
+        let interval = JatPerformance.begin("Render diff hunk")
+        defer { JatPerformance.end("Render diff hunk", interval) }
+        pane.renderInput = input
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = Self.lineHeight
@@ -430,12 +444,20 @@ private final class DiffCodeTextView: NSTextView {
 }
 
 private final class DiffRowBackground: NSView {
+    struct RenderInput: Equatable {
+        let lines: [TerminalGitPatch.Line]
+        let side: TerminalGitDiffText.Side
+        let position: ObjectIdentifier
+        let colorScheme: ColorScheme
+    }
+
     struct Row: Equatable {
         let kind: TerminalGitPatch.Line.Kind?
         let numbers: [Int?]
     }
 
     let scroll = HorizontalDiffScrollView()
+    var renderInput: RenderInput?
     private var gutterWidth: NSLayoutConstraint?
     private var rows: [Row] = []
     private var columnWidth: CGFloat = 0
