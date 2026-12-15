@@ -268,7 +268,7 @@ actor TerminalTabActivity {
         let pids = owners.keys.map(String.init).joined(separator: ",")
         let sockets = output("/usr/sbin/lsof", [
             "-nP", "-a", "-p", pids, "-iTCP", "-sTCP:LISTEN", "-Fpn"
-        ]) ?? ""
+        ], allowedExitCodes: [0, 1]) ?? ""
 
         var addresses: [String: Set<String>] = [:]
         var listeningPIDs: Set<Int> = []
@@ -288,7 +288,7 @@ actor TerminalTabActivity {
         return (addresses.mapValues { $0.sorted() }, listeningPIDs)
     }
 
-    private func output(_ executable: String, _ arguments: [String]) -> String? {
+    private func output(_ executable: String, _ arguments: [String], allowedExitCodes: Set<Int32> = [0]) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -300,7 +300,8 @@ actor TerminalTabActivity {
             try process.run()
             let data = stdout.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+            // lsof can return status 1 with valid records when only some requested PIDs match.
+            return allowedExitCodes.contains(process.terminationStatus) ? String(decoding: data, as: UTF8.self) : nil
         } catch {
             return nil
         }
