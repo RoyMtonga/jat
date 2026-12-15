@@ -73,42 +73,11 @@ enum JatRelaunch {
         }
     }
 
-    @MainActor static func archivePreviousBuilds() {
-        let app = Bundle.main.bundleURL.resolvingSymlinksInPath()
-        let prefix = ".Jat-previous-"
-        guard !app.lastPathComponent.hasPrefix(prefix),
-              let identifier = Bundle.main.bundleIdentifier else { return }
-        let files = FileManager.default
-        guard let siblings = try? files.contentsOfDirectory(
-            at: app.deletingLastPathComponent(), includingPropertiesForKeys: [.isSymbolicLinkKey]
-        ) else { return }
-        let running = Set(NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-            .compactMap { $0.bundleURL?.resolvingSymlinksInPath().path })
-        for previous in siblings where previous.pathExtension == "app" {
-            let name = previous.deletingPathExtension().lastPathComponent
-            guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
-                  !running.contains(previous.path),
-                  (try? previous.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { continue }
-            let backup = previous.deletingPathExtension().appendingPathExtension("backup")
-            guard !files.fileExists(atPath: backup.path) else { continue }
-            do {
-                try files.createDirectory(at: backup, withIntermediateDirectories: false)
-                try files.moveItem(
-                    at: previous.appendingPathComponent("Contents", isDirectory: true),
-                    to: backup.appendingPathComponent("ArchivedContents", isDirectory: true)
-                )
-                // Remove the empty bundle wrapper so Launch Services can't follow its old file identity.
-                _ = rmdir(previous.path)
-            } catch {
-                _ = rmdir(backup.path)
-            }
-        }
-    }
-
     static func schedule(using staged: URL?) throws {
         let app = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let backup = app.deletingLastPathComponent()
-            .appendingPathComponent(".Jat-previous-\(UUID().uuidString).app")
+            .appendingPathComponent(".Jat-previous-\(UUID().uuidString).backup", isDirectory: true)
+            .appendingPathComponent(app.lastPathComponent, isDirectory: true)
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
         helper.arguments = ["-c", helperScript, "jat-relaunch", String(ProcessInfo.processInfo.processIdentifier),
@@ -135,16 +104,24 @@ enum JatRelaunch {
         exec /usr/bin/open -n -a "$app"
     fi
 
-    if ! /bin/mv "$app" "$backup"; then
+    # Keep the installed bundle's directory identity for the Dock. Keep the old executable
+    # inside a signed .app so macOS can identify it for helpers that outlive the update.
+    if ! /bin/mkdir -p "$backup"; then
         exec /usr/bin/open -n -a "$app"
     fi
-    if ! /bin/mv "$staged" "$app"; then
-        /bin/mv "$backup" "$app" && /usr/bin/open -n -a "$app"
+    if ! /bin/mv "$app/Contents" "$backup/Contents"; then
+        /bin/rmdir "$backup" "${backup%/*}"
+        exec /usr/bin/open -n -a "$app"
+    fi
+    if ! /bin/mv "$staged/Contents" "$app/Contents"; then
+        /bin/mv "$backup/Contents" "$app/Contents" && /usr/bin/open -n -a "$app"
         exit 1
     fi
     if ! /usr/bin/open -n -a "$app"; then
-        /bin/mv "$app" "$staged" && /bin/mv "$backup" "$app" && /usr/bin/open -n -a "$app"
+        /bin/mv "$app/Contents" "$staged/Contents" &&
+            /bin/mv "$backup/Contents" "$app/Contents" && /usr/bin/open -n -a "$app"
         exit 1
     fi
+    /bin/rmdir "$staged" 2>/dev/null || true
     """#
 }
