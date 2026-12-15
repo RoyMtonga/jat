@@ -127,10 +127,15 @@ extension Ghostty {
             app.openConfig()
         }
 
-        func openConfig() {
+        var hasExplicitConfigPath: Bool { configPath != nil }
+
+        var editableConfigURL: URL? {
             let str = configPath ?? Ghostty.AllocatedString(ghostty_config_open_path()).string
-            guard !str.isEmpty else { return }
-            let fileURL = URL(fileURLWithPath: str).absoluteString
+            return str.isEmpty ? nil : URL(fileURLWithPath: str)
+        }
+
+        func openConfig() {
+            guard let fileURL = editableConfigURL?.absoluteString else { return }
             var action = ghostty_action_open_url_s()
             action.kind = GHOSTTY_ACTION_OPEN_URL_KIND_TEXT
             fileURL.withCString { cStr in

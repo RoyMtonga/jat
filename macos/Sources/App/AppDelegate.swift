@@ -23,6 +23,7 @@ class AppDelegate: NSObject,
     @IBOutlet private var menuServices: NSMenu?
     @IBOutlet private var menuCheckForUpdates: NSMenuItem?
     @IBOutlet private var menuOpenConfig: NSMenuItem?
+    @IBOutlet private var menuSettings: NSMenuItem?
     @IBOutlet private var menuReloadConfig: NSMenuItem?
     @IBOutlet private var menuSecureInput: NSMenuItem?
     @IBOutlet private var menuQuit: NSMenuItem?
@@ -172,6 +173,7 @@ class AppDelegate: NSObject,
     private let appIconUpdater = AppIconUpdater()
 
     @MainActor private lazy var menuShortcutManager = Ghostty.MenuShortcutManager()
+    @MainActor private var settingsWindowController: SettingsWindowController?
 
     override init() {
 #if DEBUG
@@ -636,6 +638,12 @@ class AppDelegate: NSObject,
     }
 
     private func localEventKeyDown(_ event: NSEvent) -> NSEvent? {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if modifiers == .command, event.charactersIgnoringModifiers == "," {
+            Task { @MainActor [weak self] in self?.showSettings(nil) }
+            return nil
+        }
+
         // If the tab overview is visible and escape is pressed, close it.
         // This can't POSSIBLY be right and is probably a FirstResponder problem
         // that we should handle elsewhere in our program. But this works and it
@@ -718,6 +726,7 @@ class AppDelegate: NSObject,
 
     @MainActor @objc private func keyboardSelectionDidChange(_ notification: Notification) {
         syncMenuShortcuts(ghostty.config)
+        settingsWindowController?.configurationDidChange()
         TerminalController.all.forEach { $0.relabelTabs() }
     }
 
@@ -862,6 +871,7 @@ class AppDelegate: NSObject,
         // Config could change keybindings, so update everything that depends on that
         DispatchQueue.main.async {
             self.syncMenuShortcuts(config)
+            self.settingsWindowController?.configurationDidChange()
         }
         TerminalController.all.forEach { $0.relabelTabs() }
 
@@ -1010,6 +1020,13 @@ class AppDelegate: NSObject,
     }
 
     // MARK: - IB Actions
+
+    @MainActor @IBAction func showSettings(_ sender: Any?) {
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(ghostty: ghostty)
+        }
+        settingsWindowController?.show()
+    }
 
     @IBAction func openConfig(_ sender: Any?) {
         ghostty.openConfig()
@@ -1261,7 +1278,7 @@ extension AppDelegate {
         // modify this stuff as code.
         self.menuAbout?.setImageIfDesired(systemSymbolName: "info.circle")
         self.menuCheckForUpdates?.setImageIfDesired(systemSymbolName: "square.and.arrow.down")
-        self.menuOpenConfig?.setImageIfDesired(systemSymbolName: "gear")
+        self.menuSettings?.setImageIfDesired(systemSymbolName: "gear")
         self.menuReloadConfig?.setImageIfDesired(systemSymbolName: "arrow.trianglehead.2.clockwise.rotate.90")
         self.menuSecureInput?.setImageIfDesired(systemSymbolName: "lock.display")
         self.menuNewWindow?.setImageIfDesired(systemSymbolName: "macwindow.badge.plus")
@@ -1306,7 +1323,12 @@ extension AppDelegate {
         menuShortcutManager.reset()
 
         syncMenuShortcut(config, action: "check_for_updates", menuItem: self.menuCheckForUpdates)
-        syncMenuShortcut(config, action: "open_config", menuItem: self.menuOpenConfig)
+        if let shortcut = config.keyboardShortcut(for: "open_config"),
+           shortcut.key.character == ",", shortcut.modifiers == .command {
+            menuOpenConfig?.keyEquivalent = ""
+        } else {
+            syncMenuShortcut(config, action: "open_config", menuItem: self.menuOpenConfig)
+        }
         syncMenuShortcut(config, action: "reload_config", menuItem: self.menuReloadConfig)
         syncMenuShortcut(config, action: "quit", menuItem: self.menuQuit)
 

@@ -227,6 +227,20 @@ extension Ghostty {
             return ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8))) ? v : nil
         }
 
+        var settingsFontSize: Double {
+            var size: Float32 = 13
+            let key = "font-size"
+            if let config { _ = ghostty_config_get(config, &size, key, UInt(key.utf8.count)) }
+            return Double(size)
+        }
+
+        var inheritsWorkingDirectory: Bool {
+            var inherits = true
+            let key = "window-inherit-working-directory"
+            if let config { _ = ghostty_config_get(config, &inherits, key, UInt(key.utf8.count)) }
+            return inherits
+        }
+
         var windowPositionY: Int16? {
             guard let config = self.config else { return nil }
             var v: Int16 = 0
