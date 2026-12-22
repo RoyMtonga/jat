@@ -855,14 +855,6 @@ struct TerminalGitSidebar: View {
                 }
 
                 if history {
-                    Button {
-                        model.inspect(.graph)
-                    } label: {
-                        Label("Open Graph", systemImage: "point.3.connected.trianglepath.dotted")
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.bordered)
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(model.branchCommits) { commit in
@@ -901,7 +893,6 @@ struct TerminalGitSidebar: View {
                 Spacer()
             }
         }
-        .padding(.horizontal, 8)
         .onAppear { rememberRepository(model.root) }
         .onChange(of: model.root) { root in rememberRepository(root) }
         .confirmationDialog("Force push?", isPresented: $confirmingForcePush,
@@ -1165,44 +1156,55 @@ struct TerminalGitSidebar: View {
     }
 
     private func commitComposer(hasStagedChanges: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            TextField("Enter commit message", text: $model.draft, axis: .vertical)
-                .accessibilityLabel("Commit message")
-                .textFieldStyle(.plain)
-                .font(.system(.callout, design: .monospaced))
-                .lineLimit(4...7)
-                .padding(10)
+        let canCommit = !model.busy && !model.generatingCommitMessage && model.canPull && hasStagedChanges
+            && !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-            HStack {
-                Button(action: requestCommitMessage) {
-                    if model.generatingCommitMessage {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 14, height: 14)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .frame(width: 14, height: 14)
+        return TerminalGitGlassSurface(cornerRadius: 18, interactive: true) {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Write a commit message…", text: $model.draft, axis: .vertical)
+                    .accessibilityLabel("Commit message")
+                    .textFieldStyle(.plain)
+                    .font(.system(.callout, design: .monospaced))
+                    .lineLimit(3...6)
+                    .frame(maxWidth: .infinity, minHeight: 76, alignment: .topLeading)
+                    .padding(.horizontal, 13)
+                    .padding(.top, 12)
+
+                HStack(spacing: 8) {
+                    Button(action: requestCommitMessage) {
+                        HStack(spacing: 7) {
+                            if model.generatingCommitMessage {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "sparkles")
+                            }
+                            Text(model.generatingCommitMessage ? "Generating…" : "Generate with Codex")
+                        }
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 32)
+                        .contentShape(Capsule())
                     }
-                }
-                .controlSize(.small)
-                .disabled(model.busy || model.generatingCommitMessage || !model.canPull || !hasStagedChanges)
-                .accessibilityLabel(model.generatingCommitMessage ? "Generating commit message" : "Generate Commit Message")
-                .help("Generate a commit message with Codex using the staged diff")
+                    .buttonStyle(.plain)
+                    .disabled(model.busy || model.generatingCommitMessage || !model.canPull || !hasStagedChanges)
+                    .accessibilityLabel(model.generatingCommitMessage ? "Generating commit message" : "Generate commit message with Codex")
+                    .help("Generate a commit message with Codex using the staged diff")
 
-                Spacer()
-                Button("Commit Staged") { Task { await model.commit() } }
-                    .controlSize(.small)
-                    .disabled(model.busy || model.generatingCommitMessage || !model.canPull || !hasStagedChanges
-                              || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Spacer(minLength: 6)
+
+                    if !hasStagedChanges {
+                        Text("Stage changes to commit")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    commitSendButton(enabled: canCommit)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
-        }
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.12))
-                .allowsHitTesting(false)
+            .frame(maxWidth: .infinity)
         }
         .alert("Replace your commit message?", isPresented: $confirmingDraftReplacement, presenting: draftToReplace) { draft in
             Button("Generate with Codex") {
@@ -1211,6 +1213,31 @@ struct TerminalGitSidebar: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Codex will use the staged diff to draft a new message.")
+        }
+    }
+
+    @ViewBuilder
+    private func commitSendButton(enabled: Bool) -> some View {
+        let button = Button {
+            Task { await model.commit() }
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(enabled ? Color.primary : Color.secondary)
+        .disabled(!enabled)
+        .accessibilityLabel("Commit staged changes")
+        .help("Commit staged changes")
+
+        if #available(macOS 26.0, *) {
+            button.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            button
+                .background(.regularMaterial, in: Circle())
+                .overlay { Circle().strokeBorder(Color.primary.opacity(0.12)) }
         }
     }
 
@@ -1478,40 +1505,88 @@ struct TerminalGitSidebar: View {
     }
 }
 
-private struct TerminalGitViewPicker: NSViewRepresentable {
+private struct TerminalGitViewPicker: View {
     @Binding var history: Bool
     let changeCount: Int
 
-    func makeCoordinator() -> Coordinator { Coordinator(history: $history) }
+    var body: some View {
+        let tabs = HStack(spacing: 2) {
+            segment(
+                changeCount == 0 ? "Changes" : "Changes (\(changeCount))",
+                selected: !history
+            ) { history = false }
+            segment("History", selected: history) {
+                history = true
+            }
+        }
+        .padding(3)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Git view")
 
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(
-            labels: ["Changes", "History"], trackingMode: .selectOne,
-            target: context.coordinator, action: #selector(Coordinator.selectionChanged(_:))
-        )
-        control.segmentDistribution = .fillEqually
-        control.setAccessibilityLabel("Git view")
-        return control
+        Group {
+            if #available(macOS 26.0, *) {
+                tabs.glassEffect(.regular, in: Capsule())
+            } else {
+                tabs.background(.regularMaterial, in: Capsule())
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.history = $history
-        control.setLabel(changeCount == 0 ? "Changes" : "Changes (\(changeCount))", forSegment: 0)
-        control.selectedSegment = history ? 1 : 0
+    private func segment(
+        _ title: String,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16), action)
+        } label: {
+            Text(title)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity, minHeight: 26)
+                .padding(.horizontal, 8)
+                .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct TerminalGitGlassSurface<Content: View>: View {
+    let cornerRadius: CGFloat
+    let interactive: Bool
+    let content: Content
+
+    init(
+        cornerRadius: CGFloat,
+        interactive: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cornerRadius = cornerRadius
+        self.interactive = interactive
+        self.content = content()
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        let natural = nsView.intrinsicContentSize
-        return CGSize(width: proposal.width ?? natural.width, height: natural.height)
-    }
+    @ViewBuilder
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
-    final class Coordinator: NSObject {
-        var history: Binding<Bool>
-
-        init(history: Binding<Bool>) { self.history = history }
-
-        @objc func selectionChanged(_ control: NSSegmentedControl) {
-            history.wrappedValue = control.selectedSegment == 1
+        if #available(macOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: shape)
+            } else {
+                content.glassEffect(.regular, in: shape)
+            }
+        } else {
+            content
+                .background(.regularMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(Color.primary.opacity(0.12))
+                }
         }
     }
 }

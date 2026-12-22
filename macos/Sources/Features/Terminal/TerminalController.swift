@@ -2013,6 +2013,7 @@ private final class VerticalSidebarBorder: NSView {
 private struct VerticalTitlebarButton: View {
     let icon: String
     let label: String
+    var horizontalPadding: CGFloat = 10
     let action: () -> Void
 
     var body: some View {
@@ -2031,7 +2032,7 @@ private struct VerticalTitlebarButton: View {
         .controlSize(.regular)
         .help(label)
         .accessibilityLabel(label)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, horizontalPadding)
         .ignoresSafeArea()
     }
 
@@ -2363,6 +2364,8 @@ private struct VerticalTabLayout<Content: View>: View {
         .frame(height: 42)
     }
 
+    private var sidebarHorizontalInset: CGFloat { 8 }
+
     private var sidebar: some View {
         VStack(spacing: 8) {
             if gitMode {
@@ -2378,17 +2381,29 @@ private struct VerticalTabLayout<Content: View>: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 4) {
                 sidebarModeSwitcher
-                Spacer(minLength: 8)
-                if gitMode, let totals = git.workingTreeDiffTotals {
-                    TerminalGitDiffCounts(additions: totals.additions, deletions: totals.deletions)
-                        .padding(.trailing, 8)
-                        .help("Working tree diff totals")
+                Spacer(minLength: 0)
+                if gitMode, git.root != nil {
+                    if let totals = git.workingTreeDiffTotals {
+                        ViewThatFits(in: .horizontal) {
+                            TerminalGitDiffCounts(additions: totals.additions, deletions: totals.deletions)
+                                .help("Working tree diff totals")
+                            Color.clear.frame(width: 0, height: 0)
+                        }
+                    }
+                    VerticalTitlebarButton(
+                        icon: "point.3.connected.trianglepath.dotted",
+                        label: "Open Graph",
+                        horizontalPadding: 0
+                    ) {
+                        git.inspect(.graph)
+                    }
+                    .fixedSize()
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, sidebarHorizontalInset)
         .padding(.bottom, 8)
         .frame(width: sidebarWidth)
         // AppKit doesn't send a single notification covering tab groups, title changes, and reorder.
@@ -2418,13 +2433,16 @@ private struct VerticalTabLayout<Content: View>: View {
 
     private func sidebarModeTab(_ title: LocalizedStringKey, icon: String, git: Bool) -> some View {
         let selected = gitMode == git
+        // Leave room for the graph button at the minimum sidebar width.
+        let footerChromeWidth = 2 * sidebarHorizontalInset + 8 + 8 + 30
+        let tabWidth = min(42, (sidebarWidth - footerChromeWidth) / 2)
         return Button {
             gitMode = git
         } label: {
             Image(systemName: icon)
                 .font(.callout.weight(.medium))
                 .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .frame(width: 42, height: 24)
+                .frame(width: tabWidth, height: 24)
                 .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
                 .contentShape(Capsule())
         }
