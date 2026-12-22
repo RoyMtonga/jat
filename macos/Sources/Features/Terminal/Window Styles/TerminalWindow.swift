@@ -547,7 +547,7 @@ class TerminalWindow: NSWindow {
         defer { updateColorSchemeForSurfaceTree() }
 
         // Basic properties
-        appearance = surfaceConfig.windowAppearance
+        appearance = SettingsInterfaceColorScheme.current.appearance ?? surfaceConfig.windowAppearance
         hasShadow = surfaceConfig.macosWindowShadow
 
         // Window transparency only takes effect if our window is not native fullscreen.

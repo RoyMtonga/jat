@@ -166,6 +166,7 @@ class AppDelegate: NSObject,
 
     /// The observer for the app appearance.
     private var appearanceObserver: NSKeyValueObservation?
+    private var systemAppearanceObserver: NSObjectProtocol?
 
     /// Signals
     private var signals: [DispatchSourceSignal] = []
@@ -324,17 +325,15 @@ class AppDelegate: NSObject,
         self.appearanceObserver = NSApplication.shared.observe(
             \.effectiveAppearance,
              options: [.new, .initial]
-        ) { _, change in
-            guard let appearance = change.newValue else { return }
-            guard let app = self.ghostty.app else { return }
-            let scheme: ghostty_color_scheme_e
-            if appearance.isDark {
-                scheme = GHOSTTY_COLOR_SCHEME_DARK
-            } else {
-                scheme = GHOSTTY_COLOR_SCHEME_LIGHT
-            }
-
-            ghostty_app_set_color_scheme(app, scheme)
+        ) { _, _ in
+            DispatchQueue.main.async { self.syncTerminalColorScheme() }
+        }
+        self.systemAppearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.async { self?.syncTerminalColorScheme() }
         }
 
         // Setup our menu
@@ -881,7 +880,10 @@ class AppDelegate: NSObject,
         // Config could change window appearance. We wrap this in an async queue because when
         // this is called as part of application launch it can deadlock with an internal
         // AppKit mutex on the appearance.
-        DispatchQueue.main.async { self.syncAppearance(config: config) }
+        DispatchQueue.main.async {
+            self.syncAppearance()
+            self.syncTerminalColorScheme()
+        }
 
         // Decide whether to hide/unhide app from dock and app switcher
         switch config.macosHidden {
@@ -923,9 +925,22 @@ class AppDelegate: NSObject,
         updateAppIcon(from: config)
     }
 
-    /// Sync the appearance of our app with the theme specified in the config.
-    private func syncAppearance(config: Ghostty.Config) {
-        NSApplication.shared.appearance = .init(ghosttyConfig: config)
+    /// Sync the app interface with the user's appearance preference.
+    @MainActor private func syncAppearance() {
+        SettingsInterfaceColorScheme.current.apply(to: NSApplication.shared)
+    }
+
+    @MainActor private func syncTerminalColorScheme() {
+        guard let app = ghostty.app else { return }
+        let appearance = SettingsInterfaceColorScheme.terminalAppearance(config: ghostty.config)
+        let scheme: ghostty_color_scheme_e = appearance.isDark
+            ? GHOSTTY_COLOR_SCHEME_DARK
+            : GHOSTTY_COLOR_SCHEME_LIGHT
+        ghostty_app_set_color_scheme(app, scheme)
+
+        for window in NSApplication.shared.windows {
+            (window.windowController as? BaseTerminalController)?.updateColorSchemeForSurfaceTree()
+        }
     }
 
     private func updateAppIcon(from config: Ghostty.Config) {

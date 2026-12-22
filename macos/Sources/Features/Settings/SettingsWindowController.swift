@@ -3,9 +3,11 @@ import GhosttyKit
 import SwiftUI
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
-    enum Pane: String, CaseIterable {
+final class SettingsWindowController: NSWindowController {
+    enum Pane: String, CaseIterable, Identifiable {
         case appearance, terminal, shortcuts
+
+        static let preferenceKey = "SettingsSelectedPane"
 
         var title: String { rawValue.capitalized }
 
@@ -17,19 +19,24 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
             }
         }
 
-        var identifier: NSToolbarItem.Identifier { .init(rawValue) }
+        var searchTerms: String {
+            switch self {
+            case .appearance: "appearance interface color scheme light dark auto terminal theme themes font size text panes split comfortable compact"
+            case .terminal: "terminal shell command starting folder directory inherit new sessions restore windows tabs"
+            case .shortcuts: "shortcuts keyboard keys keybindings window tabs panes navigation sidebar command palette find"
+            }
+        }
+
+        var id: String { rawValue }
     }
 
-    private static let panePreference = "SettingsSelectedPane"
     private let model: SettingsModel
-    private var pane: Pane
 
     init(ghostty: Ghostty.App) {
         model = SettingsModel(ghostty: ghostty)
-        pane = UserDefaults.ghostty.string(forKey: Self.panePreference).flatMap(Pane.init(rawValue:)) ?? .appearance
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 570, height: 420),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -37,16 +44,11 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.toolbarStyle = .preference
-        window.center()
+        window.title = "Settings"
+        window.contentMinSize = NSSize(width: 800, height: 600)
         window.setFrameAutosaveName("JatSettings")
-
-        let toolbar = NSToolbar(identifier: "JatSettingsToolbar")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconAndLabel
-        toolbar.allowsUserCustomization = false
-        window.toolbar = toolbar
-        select(pane)
+        if !window.setFrameUsingName("JatSettings") { window.center() }
+        window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -64,64 +66,143 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
         guard window?.isVisible == true else { return }
         model.refresh()
     }
+}
 
-    private func select(_ pane: Pane) {
-        self.pane = pane
-        window?.title = pane.title
-        window?.toolbar?.selectedItemIdentifier = pane.identifier
-        window?.contentViewController = NSHostingController(rootView: SettingsView(pane: pane, model: model))
-        UserDefaults.ghostty.set(pane.rawValue, forKey: Self.panePreference)
+enum SettingsInterfaceColorScheme: String, CaseIterable, Identifiable {
+    case auto, light, dark
+
+    static let preferenceKey = "SettingsInterfaceColorScheme"
+
+    var id: String { rawValue }
+    var title: String { rawValue == "auto" ? "Auto" : rawValue.capitalized }
+
+    @MainActor var appearance: NSAppearance? {
+        switch self {
+        case .auto: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
     }
 
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        Pane.allCases.map(\.identifier)
+    @MainActor static var systemAppearance: NSAppearance {
+        let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        return NSAppearance(named: isDark ? .darkAqua : .aqua)!
     }
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+    @MainActor static func terminalAppearance(config: Ghostty.Config) -> NSAppearance {
+        NSAppearance(ghosttyConfig: config) ?? systemAppearance
     }
 
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+    @MainActor static var current: Self {
+        UserDefaults.ghostty.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .auto
     }
 
-    func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        guard let pane = Pane(rawValue: identifier.rawValue) else { return nil }
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.label = pane.title
-        item.paletteLabel = pane.title
-        item.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: pane.title)
-        item.target = self
-        item.action = #selector(selectToolbarItem(_:))
-        return item
-    }
-
-    @objc private func selectToolbarItem(_ item: NSToolbarItem) {
-        guard let pane = Pane(rawValue: item.itemIdentifier.rawValue) else { return }
-        select(pane)
+    @MainActor func apply(to application: NSApplication) {
+        application.appearance = appearance
     }
 }
 
 @MainActor
 final class SettingsModel: ObservableObject {
     struct Shortcut: Identifiable {
+        enum Group: String, CaseIterable {
+            case window, tabs, panes, navigation
+            var title: String { rawValue.capitalized }
+        }
+
         let label: String
         let keys: String?
+        let group: Group
         var id: String { label }
+    }
+
+    struct ThemeOption: Identifiable {
+        let name: String
+        let value: String
+        let background: UInt32?
+        let foreground: UInt32?
+        let palette: [UInt32]
+        let isDark: Bool?
+
+        var id: String { value.isEmpty ? "default" : value }
+
+        static let defaultTheme = ThemeOption(
+            name: "Default", value: "", background: nil, foreground: nil, palette: [], isDark: nil
+        )
+
+        private init(
+            name: String,
+            value: String,
+            background: UInt32?,
+            foreground: UInt32?,
+            palette: [UInt32],
+            isDark: Bool?
+        ) {
+            self.name = name
+            self.value = value
+            self.background = background
+            self.foreground = foreground
+            self.palette = palette
+            self.isDark = isDark
+        }
+
+        init(url: URL) {
+            name = url.lastPathComponent
+            value = url.lastPathComponent
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            var background: UInt32?
+            var foreground: UInt32?
+            var palette: [Int: UInt32] = [:]
+
+            for line in text.components(separatedBy: .newlines) {
+                let pair = line.split(separator: "=", maxSplits: 1).map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }
+                guard pair.count == 2, !pair[0].hasPrefix("#") else { continue }
+                if pair[0] == "palette" {
+                    let entry = pair[1].split(separator: "=", maxSplits: 1).map {
+                        $0.trimmingCharacters(in: .whitespaces)
+                    }
+                    if entry.count == 2, let index = Int(entry[0]), let value = Self.parseColor(entry[1]) {
+                        palette[index] = value
+                    }
+                } else if let value = Self.parseColor(pair[1]) {
+                    if pair[0] == "background" { background = value }
+                    if pair[0] == "foreground" { foreground = value }
+                }
+            }
+
+            self.background = background
+            self.foreground = foreground
+            self.palette = palette.keys.sorted().compactMap { palette[$0] }
+            if let background, let foreground {
+                self.isDark = Self.luminance(background) < Self.luminance(foreground)
+            } else {
+                self.isDark = nil
+            }
+        }
+
+        private static func parseColor(_ text: String) -> UInt32? {
+            let hex = text.trimmingCharacters(in: CharacterSet(charactersIn: "#\" "))
+            return hex.count == 6 ? UInt32(hex, radix: 16) : nil
+        }
+
+        private static func luminance(_ color: UInt32) -> Double {
+            Double((color >> 16) & 0xff) * 0.2126
+                + Double((color >> 8) & 0xff) * 0.7152
+                + Double(color & 0xff) * 0.0722
+        }
     }
 
     @Published private(set) var configuration: SettingsConfiguration?
     @Published private(set) var shortcuts: [Shortcut] = []
     @Published private(set) var fontSize: Double = 13
+    @Published private(set) var interfaceColorScheme = SettingsInterfaceColorScheme.current
     @Published private(set) var restoreWindows = "default"
     @Published private(set) var inheritDirectory = true
     @Published private(set) var errors: [SettingsConfiguration.Key: String] = [:]
 
-    let themes: [String]
+    let themes: [ThemeOption]
     private let ghostty: Ghostty.App
 
     init(ghostty: Ghostty.App) {
@@ -131,13 +212,18 @@ final class SettingsModel: ObservableObject {
         } ?? Bundle.main.resourceURL?.appendingPathComponent("ghostty", isDirectory: true)
         let directories = [Self.xdgConfig.appendingPathComponent("ghostty/themes"),
                            resources?.appendingPathComponent("themes")].compactMap { $0 }
-        let files = directories.flatMap {
-            (try? FileManager.default.contentsOfDirectory(
-                at: $0, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles
+        var seen = Set<String>()
+        var options: [ThemeOption] = []
+        for directory in directories {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles
             )) ?? []
+            for file in files where (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                guard seen.insert(file.lastPathComponent).inserted else { continue }
+                options.append(ThemeOption(url: file))
+            }
         }
-        themes = Set(files.filter { !$0.hasDirectoryPath }.map(\.lastPathComponent))
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        themes = options.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private static var xdgConfig: URL {
@@ -166,12 +252,22 @@ final class SettingsModel: ObservableObject {
     func refresh() {
         configuration = readConfiguration()
         fontSize = ghostty.config.settingsFontSize
+        interfaceColorScheme = .current
         restoreWindows = ghostty.config.windowSaveState
         inheritDirectory = ghostty.config.inheritsWorkingDirectory
         shortcuts = Self.readShortcuts(ghostty.config)
     }
 
     func openConfiguration() { ghostty.openConfig() }
+
+    func setInterfaceColorScheme(_ scheme: SettingsInterfaceColorScheme) {
+        interfaceColorScheme = scheme
+        UserDefaults.ghostty.set(scheme.rawValue, forKey: SettingsInterfaceColorScheme.preferenceKey)
+        scheme.apply(to: NSApplication.shared)
+        for window in NSApplication.shared.windows {
+            (window.windowController as? BaseTerminalController)?.syncAppearance()
+        }
+    }
 
     func set(_ key: SettingsConfiguration.Key, to value: String, disableLocalColors: Bool = false) {
         do {
@@ -214,23 +310,24 @@ final class SettingsModel: ObservableObject {
     }
 
     private static func readShortcuts(_ config: Ghostty.Config) -> [Shortcut] {
-        let actions = [
-            ("New Tab", "new_tab"), ("Close Tab", "close_tab"), ("Previous Tab", "previous_tab"),
-            ("Next Tab", "next_tab"), ("Split Right", "new_split:right"), ("Split Down", "new_split:down"),
-            ("Previous Split", "goto_split:previous"), ("Next Split", "goto_split:next"),
-            ("Zoom Split", "toggle_split_zoom"), ("Find", "start_search"),
-            ("Command Palette", "toggle_command_palette"),
+        let actions: [(String, String, Shortcut.Group)] = [
+            ("New Tab", "new_tab", .tabs), ("Close Tab", "close_tab", .tabs),
+            ("Previous Tab", "previous_tab", .tabs), ("Next Tab", "next_tab", .tabs),
+            ("Split Right", "new_split:right", .panes), ("Split Down", "new_split:down", .panes),
+            ("Previous Split", "goto_split:previous", .panes), ("Next Split", "goto_split:next", .panes),
+            ("Zoom Split", "toggle_split_zoom", .panes), ("Find", "start_search", .navigation),
+            ("Command Palette", "toggle_command_palette", .navigation),
         ]
-        var rows = actions.map { label, action in
+        var rows = actions.map { label, action, group in
             if let shortcut = config.keyboardShortcut(for: action) {
-                return Shortcut(label: label, keys: Self.keys(shortcut.key.character, modifiers: shortcut.modifiers))
+                return Shortcut(label: label, keys: Self.keys(shortcut.key.character, modifiers: shortcut.modifiers), group: group)
             }
             if let trigger = config.keybindTrigger(for: action), trigger.tag == GHOSTTY_TRIGGER_PHYSICAL,
                let key = Ghostty.Input.Key(cKey: trigger.key.physical) {
                 let modifiers = EventModifiers(nsFlags: Ghostty.eventModifierFlags(mods: trigger.mods))
-                return Shortcut(label: label, keys: Self.modifierPrefix(modifiers) + key.rawValue.uppercased())
+                return Shortcut(label: label, keys: Self.modifierPrefix(modifiers) + key.rawValue.uppercased(), group: group)
             }
-            return Shortcut(label: label, keys: nil)
+            return Shortcut(label: label, keys: nil, group: group)
         }
         for (label, selector) in [
             ("Toggle Sidebar", "toggleVerticalTabs:"), ("Switch Sidebar View", "switchSidebarView:"),
@@ -244,7 +341,7 @@ final class SettingsModel: ObservableObject {
                 if flags.contains(.control) { modifiers.insert(.control) }
                 if flags.contains(.shift) || key?.isUppercase == true { modifiers.insert(.shift) }
             }
-            rows.append(Shortcut(label: label, keys: key.map { Self.keys($0, modifiers: modifiers) }))
+            rows.append(Shortcut(label: label, keys: key.map { Self.keys($0, modifiers: modifiers) }, group: .window))
         }
         return rows
     }

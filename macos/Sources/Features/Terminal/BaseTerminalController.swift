@@ -1693,12 +1693,14 @@ extension BaseTerminalController: NSMenuItemValidation {
     /// ``syncAppearance(_:)`` via notification,
     /// so we avoid redundant calls.
     func updateColorSchemeForSurfaceTree() {
-        /// Derive the target scheme from `window-theme` or system appearance.
+        /// Derive the target scheme from the focused surface's Ghostty config or system appearance.
         /// We set the scheme on surfaces so they pick the correct theme
         /// and let ``syncAppearance(_:)`` update the window accordingly.
         ///
-        /// Using App's effectiveAppearance here to prevent incorrect updates.
-        let themeAppearance = NSApplication.shared.effectiveAppearance
+        /// Use the surface config directly so Jat's interface appearance does not
+        /// change Ghostty's selected terminal theme.
+        let themeAppearance = focusedSurface?.derivedConfig.windowAppearance
+            ?? SettingsInterfaceColorScheme.systemAppearance
         let scheme: ghostty_color_scheme_e
         if themeAppearance.isDark {
             scheme = GHOSTTY_COLOR_SCHEME_DARK
