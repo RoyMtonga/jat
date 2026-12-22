@@ -1913,6 +1913,9 @@ extension Ghostty {
 
             self.init(app, baseConfig: config, uuid: uuid)
 
+            // Background tabs may not report their directory until they are selected.
+            pwd = config.workingDirectory
+
             // Restore the saved title after initialization
             if let title = savedTitle {
                 self.title = title

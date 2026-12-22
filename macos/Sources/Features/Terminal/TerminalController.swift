@@ -2601,10 +2601,17 @@ private struct VerticalTabLayout<Content: View>: View {
             let terminals = terminal?.surfaceTree.compactMap { ttyName($0) } ?? []
             let focusedSurface = terminal?.focusedSurface ?? terminal?.surfaceTree.first
             let focusedTerminal = focusedSurface.flatMap { ttyName($0) } ?? terminals.first
-            return Tab(id: ObjectIdentifier(window), title: window.title.isEmpty ? "Terminal" : window.title,
+            let customTitle = terminal?.titleOverride ?? focusedSurface?.titleOverride
+            let directory = focusedSurface?.pwd
+            let automaticTitle = [window.title, focusedSurface?.title].compactMap { $0 }
+                .first { !$0.isEmpty && $0 != "Terminal" }
+            let directoryName = directory.flatMap { path in
+                path.isEmpty ? nil : URL(fileURLWithPath: path).lastPathComponent
+            }
+            return Tab(id: ObjectIdentifier(window), title: customTitle ?? automaticTitle ?? directoryName ?? "Terminal",
                        selected: window === selected, terminals: Set(terminals),
-                       focusedTerminal: focusedTerminal, directory: focusedSurface?.pwd,
-                       hasCustomTitle: terminal?.titleOverride != nil || focusedSurface?.titleOverride != nil)
+                       focusedTerminal: focusedTerminal, directory: directory,
+                       hasCustomTitle: customTitle != nil)
         }
         if tabs != snapshot { tabs = snapshot }
     }
